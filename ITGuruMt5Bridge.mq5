@@ -762,10 +762,12 @@ int ParseOrders(string json, BridgeOrder &out[])
 
 //=========================== Status callback =================================
 
-// Returns true only once the server has confirmed receipt (HTTP 200), so
-// callers that must not silently lose a report (e.g. closed-position
-// outcomes) can persist/retry on failure instead of treating a logged
-// warning as sufficient.
+// Returns true only once the server has confirmed it actually applied the
+// update (HTTP 200 *and* applied>0 in the response body — status.php also
+// returns 200 with applied:0 for a missing orderId or a refused lifecycle
+// transition), so callers that must not silently lose a report (e.g.
+// closed-position outcomes) can persist/retry on failure instead of
+// treating a logged warning as sufficient.
 bool PostStatus(string orderId, string status, string brokerTicket, string message, double filledPrice=0.0, int digits=-1, string extraJson="")
 {
    int fmtDigits = (digits>=0) ? digits : _Digits;
@@ -804,6 +806,18 @@ bool PostStatus(string orderId, string status, string brokerTicket, string messa
    if(code!=200)
    {
       LogEvent("ERROR","STATUS_POST_HTTP",orderId,"endpoint="+url+" HTTP "+(string)code+" responseBody="+resp+" bodyBytes="+(string)bodyByteCount);
+      return false;
+   }
+
+   // HTTP 200 alone does not confirm the server actually stored the
+   // outcome: status.php also returns 200 with applied:0 for an unknown
+   // orderId or a refused lifecycle transition. Require the
+   // application-level acknowledgement before treating this as delivered,
+   // so callers keep retrying otherwise-silent failures.
+   int applied = JsonGetInt(resp,"applied",0);
+   if(applied<=0)
+   {
+      LogEvent("ERROR","STATUS_POST_NOT_APPLIED",orderId,"endpoint="+url+" status="+status+" responseBody="+resp);
       return false;
    }
 
@@ -2044,7 +2058,12 @@ bool IsOwnPosition(ulong posId)
       ulong d = HistoryDealGetTicket(i);
       if(d==0) continue;
       if((long)HistoryDealGetInteger(d, DEAL_ENTRY)!=DEAL_ENTRY_IN) continue;
-      return IsOwnMagic((long)HistoryDealGetInteger(d, DEAL_MAGIC));
+      // On a netting account a bridge order can add to an existing manual
+      // position (or vice versa), producing multiple opening deals on the
+      // same position id. Keep scanning instead of deciding on the first
+      // one, so a later opening deal carrying this EA's magic is still
+      // found.
+      if(IsOwnMagic((long)HistoryDealGetInteger(d, DEAL_MAGIC))) return true;
    }
    return false;
 }
@@ -2217,6 +2236,13 @@ void RetryPendingCloseReports()
       keepMessage[sz]=g_pendingCloseMessage[i]; keepPrice[sz]=g_pendingClosePrice[i]; keepDigits[sz]=g_pendingCloseDigits[i];
       keepExtra[sz]=g_pendingCloseExtra[i];
    }
+   ArrayResize(g_pendingClosePosId, ArraySize(keepPosId));
+   ArrayResize(g_pendingCloseOrderId, ArraySize(keepOrderId));
+   ArrayResize(g_pendingCloseTicket, ArraySize(keepTicket));
+   ArrayResize(g_pendingCloseMessage, ArraySize(keepMessage));
+   ArrayResize(g_pendingClosePrice, ArraySize(keepPrice));
+   ArrayResize(g_pendingCloseDigits, ArraySize(keepDigits));
+   ArrayResize(g_pendingCloseExtra, ArraySize(keepExtra));
    ArrayCopy(g_pendingClosePosId, keepPosId); ArrayCopy(g_pendingCloseOrderId, keepOrderId);
    ArrayCopy(g_pendingCloseTicket, keepTicket); ArrayCopy(g_pendingCloseMessage, keepMessage);
    ArrayCopy(g_pendingClosePrice, keepPrice); ArrayCopy(g_pendingCloseDigits, keepDigits);
@@ -2416,7 +2442,14 @@ void ReconcileMissedCloses()
       long entry = (long)HistoryDealGetInteger(d, DEAL_ENTRY);
       if(entry!=DEAL_ENTRY_OUT && entry!=DEAL_ENTRY_OUT_BY) continue;
       ulong posId = (ulong)HistoryDealGetInteger(d, DEAL_POSITION_ID);
-      if(posId==0 || !IsOwnPosition(posId)) continue;
+      // Ownership is intentionally not checked here: for a closed position,
+      // IsOwnPosition() calls HistorySelectByPosition(), which replaces the
+      // deal list this loop is iterating, so later indexes would then
+      // address that position's history instead of the original
+      // time-window history. Collect every candidate first and defer
+      // ownership checks (and re-selecting each closing deal) to the
+      // reporting pass below, once this scan has fully finished.
+      if(posId==0) continue;
 
       int idx=-1;
       for(int k=0;k<ArraySize(seenPosId);k++) if(seenPosId[k]==posId) { idx=k; break; }
@@ -2431,7 +2464,10 @@ void ReconcileMissedCloses()
       else if(d > lastDealForPos[idx]) lastDealForPos[idx]=d; // keep the most recent closing deal
    }
    for(int k=0;k<ArraySize(lastDealForPos);k++)
+   {
+      if(!IsOwnPosition(seenPosId[k])) continue;
       ReportClosedOutcome(lastDealForPos[k]);
+   }
 }
 
 int OnInit()
