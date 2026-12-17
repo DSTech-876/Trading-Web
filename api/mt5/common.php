@@ -1059,18 +1059,27 @@ function mt5ApplyOrderStatusUpdate(array &$state, array &$order, array $u, int $
         'message' => $u['message'] ?? null,
     ] + ($outcome !== [] ? ['outcome' => $outcome] : []);
 
-    $ledgerEvent = null;
+    // Status-transition and close events are independent facts: a single
+    // callback can carry both (e.g. the fill callback was lost and the first
+    // callback this order ever receives is already a FILLED+outcome close),
+    // so both must be recorded rather than treating them as mutually
+    // exclusive via elseif.
+    $ledgerEvents = [];
     if ($statusChanged) {
-        $ledgerEvent = match ($u['status']) {
+        $transitionEvent = match ($u['status']) {
             'RECEIVED' => 'ORDER_RECEIVED',
             'FILLED' => 'ORDER_EXECUTED',
             'REJECTED', 'CANCELLED', 'EXPIRED' => 'ORDER_FAILED',
             default => null,
         };
-    } elseif ($closedNow) {
-        $ledgerEvent = 'ORDER_CLOSED';
+        if ($transitionEvent !== null) {
+            $ledgerEvents[] = $transitionEvent;
+        }
     }
-    if ($ledgerEvent !== null) {
+    if ($closedNow) {
+        $ledgerEvents[] = 'ORDER_CLOSED';
+    }
+    foreach ($ledgerEvents as $ledgerEvent) {
         mt5RecordEvent($state, $ledgerEvent, [
             'signalId' => ($order['signalId'] ?? '') !== '' ? $order['signalId'] : null,
             'orderId' => $u['orderId'],

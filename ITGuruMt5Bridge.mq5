@@ -253,6 +253,25 @@ string   g_processedTicket[];
 double   g_processedPrice[];
 int      g_processedDigits[];
 
+// Closed-position outcome reports that PostStatus() failed to deliver
+// (persisted so a temporary server/connectivity outage at close can't
+// permanently lose the broker outcome) are retried from OnTimer() until the
+// server confirms receipt. One position can report to several contributing
+// orders (see ReportClosedOutcome), so each pending record is keyed by
+// positionId+orderId.
+ulong    g_pendingClosePosId[];
+string   g_pendingCloseOrderId[];
+string   g_pendingCloseTicket[];
+string   g_pendingCloseMessage[];
+double   g_pendingClosePrice[];
+int      g_pendingCloseDigits[];
+string   g_pendingCloseExtra[];
+
+// positionId+orderId pairs already confirmed delivered, so a closed position
+// re-seen by the init-time reconciliation scan isn't re-reported forever.
+ulong    g_reportedClosePosId[];
+string   g_reportedCloseOrderId[];
+
 // Monitoring counters
 int      g_statSignalsReceived  = 0;
 int      g_statSignalsDuplicate = 0;
@@ -743,7 +762,11 @@ int ParseOrders(string json, BridgeOrder &out[])
 
 //=========================== Status callback =================================
 
-void PostStatus(string orderId, string status, string brokerTicket, string message, double filledPrice=0.0, int digits=-1, string extraJson="")
+// Returns true only once the server has confirmed receipt (HTTP 200), so
+// callers that must not silently lose a report (e.g. closed-position
+// outcomes) can persist/retry on failure instead of treating a logged
+// warning as sufficient.
+bool PostStatus(string orderId, string status, string brokerTicket, string message, double filledPrice=0.0, int digits=-1, string extraJson="")
 {
    int fmtDigits = (digits>=0) ? digits : _Digits;
    string base = TrimSlash(InpBaseUrl);
@@ -775,13 +798,17 @@ void PostStatus(string orderId, string status, string brokerTicket, string messa
    if(!HttpRequest("POST",url,headers,body,resp,respHeaders,code))
    {
       LogEvent("ERROR","STATUS_POST_FAIL",orderId,"could not reach "+url+", status="+status);
-      return;
+      return false;
    }
 
    if(code!=200)
+   {
       LogEvent("ERROR","STATUS_POST_HTTP",orderId,"endpoint="+url+" HTTP "+(string)code+" responseBody="+resp+" bodyBytes="+(string)bodyByteCount);
-   else
-      LogEvent("INFO","STATUS_POST_OK",orderId,"endpoint="+url+" status="+status+" ticket="+brokerTicket+" responseBody="+resp);
+      return false;
+   }
+
+   LogEvent("INFO","STATUS_POST_OK",orderId,"endpoint="+url+" status="+status+" ticket="+brokerTicket+" responseBody="+resp);
+   return true;
 }
 
 //============================ Risk / validation ===============================
@@ -1750,9 +1777,20 @@ bool SendTrade(BridgeOrder &o)
             " source="+o.source+" strategy="+o.strategyName+" comment="+req.comment);
 
    bool ok=false;
+   bool driftExpired=false;
    int attempt=0;
    for(attempt=0; attempt<=InpMaxOrderRetries; attempt++)
    {
+      // Revalidate drift against the actual request price before every attempt:
+      // a requote may have refreshed req.price since the last check, and a
+      // signal that was within InpMaxEntryDriftPct initially can drift outside
+      // it between retries.
+      if(isMarket && !ValidateEntryDrift(o, req.price, reason))
+      {
+         driftExpired = true;
+         break;
+      }
+
       ZeroMemory(res);
       ok = OrderSend(req,res);
       LogEvent("INFO","BROKER_RESPONSE",o.orderId,
@@ -1769,6 +1807,15 @@ bool SendTrade(BridgeOrder &o)
       if(isMarket && SymbolInfoTick(o.symbol,tick))
          req.price = (o.side=="BUY" ? tick.ask : tick.bid);
       Sleep(InpRetryDelayMs);
+   }
+
+   if(driftExpired)
+   {
+      g_statSignalsRejected++;
+      LogEvent("WARN","VALIDATION_FAIL",o.orderId,reason);
+      PostStatus(o.orderId,"EXPIRED","", reason, 0.0);
+      MarkProcessed(o.orderId, "EXPIRED", "");
+      return false;
    }
 
    string ticket = (string)((res.order>0)?res.order:res.deal);
@@ -1960,6 +2007,223 @@ void UpdateDashboard()
 // OnTradeTransaction closes that gap by watching for deals/order-history entries
 // tied to pending order types (identified via the order comment == orderId) and
 // pushing the final status to the backend so monitoring/order status stays accurate.
+// True if a position with this POSITION_IDENTIFIER is still open. DEAL_POSITION_ID
+// is the stable position id, not necessarily its current ticket (a broker
+// rollover/reopening can change the ticket), so this scans open positions by
+// identifier instead of calling PositionSelectByTicket(posId) directly.
+bool IsPositionIdOpen(ulong posId)
+{
+   for(int i=0; i<PositionsTotal(); i++)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t==0 || !PositionSelectByTicket(t)) continue;
+      if((ulong)PositionGetInteger(POSITION_IDENTIFIER)==posId) return true;
+   }
+   return false;
+}
+
+// Ownership of a position for close-reporting purposes: prefer the live
+// position's own magic if it's still open (partial close), otherwise fall
+// back to the opening deal's magic from history. Manual closes carry magic 0
+// even when the opening deal belongs to this EA, so the closing deal's own
+// magic must never be used to decide ownership.
+bool IsOwnPosition(ulong posId)
+{
+   if(posId==0) return false;
+   for(int i=0; i<PositionsTotal(); i++)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t==0 || !PositionSelectByTicket(t)) continue;
+      if((ulong)PositionGetInteger(POSITION_IDENTIFIER)!=posId) continue;
+      return IsOwnMagic((long)PositionGetInteger(POSITION_MAGIC));
+   }
+   if(!HistorySelectByPosition(posId)) return false;
+   int total = HistoryDealsTotal();
+   for(int i=0; i<total; i++)
+   {
+      ulong d = HistoryDealGetTicket(i);
+      if(d==0) continue;
+      if((long)HistoryDealGetInteger(d, DEAL_ENTRY)!=DEAL_ENTRY_IN) continue;
+      return IsOwnMagic((long)HistoryDealGetInteger(d, DEAL_MAGIC));
+   }
+   return false;
+}
+
+//------------------- Pending close-report persistence/retry -------------------
+// If PostStatus() fails to deliver a closed-position outcome, the report is
+// persisted here (MT5 "Files" sandbox, same pattern as the processed-signal
+// store) and retried from OnTimer() until the server confirms receipt, so a
+// temporary outage at close can't permanently lose the broker outcome.
+
+string PendingClosesFileName() { return "ITGuruMt5Bridge_pending_closes_"+InpTerminalId+".csv"; }
+string ReportedClosesFileName() { return "ITGuruMt5Bridge_reported_closes_"+InpTerminalId+".csv"; }
+
+bool IsCloseAlreadyReported(ulong posId, string orderId)
+{
+   int n=ArraySize(g_reportedClosePosId);
+   for(int i=0;i<n;i++)
+      if(g_reportedClosePosId[i]==posId && g_reportedCloseOrderId[i]==orderId) return true;
+   return false;
+}
+
+void SaveReportedCloses()
+{
+   int fh = FileOpen(ReportedClosesFileName(), FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_SHARE_READ);
+   if(fh==INVALID_HANDLE) return;
+   int n=ArraySize(g_reportedClosePosId);
+   int start = MathMax(0, n-MAX_PROCESSED_ENTRIES);
+   for(int i=start;i<n;i++)
+      FileWrite(fh, (string)g_reportedClosePosId[i]+","+g_reportedCloseOrderId[i]);
+   FileClose(fh);
+}
+
+void LoadReportedCloses()
+{
+   ArrayResize(g_reportedClosePosId,0);
+   ArrayResize(g_reportedCloseOrderId,0);
+   int fh = FileOpen(ReportedClosesFileName(), FILE_READ|FILE_TXT|FILE_ANSI|FILE_SHARE_READ);
+   if(fh==INVALID_HANDLE) return;
+   while(!FileIsEnding(fh))
+   {
+      string line = FileReadString(fh);
+      if(StringLen(line)==0) continue;
+      string parts[];
+      if(StringSplit(line, ',', parts)<2) continue;
+      int sz=ArraySize(g_reportedClosePosId);
+      ArrayResize(g_reportedClosePosId, sz+1);
+      ArrayResize(g_reportedCloseOrderId, sz+1);
+      g_reportedClosePosId[sz]=(ulong)StringToInteger(parts[0]);
+      g_reportedCloseOrderId[sz]=parts[1];
+   }
+   FileClose(fh);
+}
+
+void MarkCloseReported(ulong posId, string orderId)
+{
+   if(IsCloseAlreadyReported(posId, orderId)) return;
+   int sz=ArraySize(g_reportedClosePosId);
+   ArrayResize(g_reportedClosePosId, sz+1);
+   ArrayResize(g_reportedCloseOrderId, sz+1);
+   g_reportedClosePosId[sz]=posId;
+   g_reportedCloseOrderId[sz]=orderId;
+   SaveReportedCloses();
+}
+
+void SavePendingCloseReports()
+{
+   int fh = FileOpen(PendingClosesFileName(), FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_SHARE_READ);
+   if(fh==INVALID_HANDLE) return;
+   int n=ArraySize(g_pendingClosePosId);
+   for(int i=0;i<n;i++)
+      FileWrite(fh, (string)g_pendingClosePosId[i]+"\t"+g_pendingCloseOrderId[i]+"\t"+g_pendingCloseTicket[i]+"\t"+
+                    g_pendingCloseMessage[i]+"\t"+DoubleToString(g_pendingClosePrice[i],8)+"\t"+
+                    (string)g_pendingCloseDigits[i]+"\t"+g_pendingCloseExtra[i]);
+   FileClose(fh);
+}
+
+void LoadPendingCloseReports()
+{
+   ArrayResize(g_pendingClosePosId,0);
+   ArrayResize(g_pendingCloseOrderId,0);
+   ArrayResize(g_pendingCloseTicket,0);
+   ArrayResize(g_pendingCloseMessage,0);
+   ArrayResize(g_pendingClosePrice,0);
+   ArrayResize(g_pendingCloseDigits,0);
+   ArrayResize(g_pendingCloseExtra,0);
+   int fh = FileOpen(PendingClosesFileName(), FILE_READ|FILE_TXT|FILE_ANSI|FILE_SHARE_READ);
+   if(fh==INVALID_HANDLE) return;
+   while(!FileIsEnding(fh))
+   {
+      string line = FileReadString(fh);
+      if(StringLen(line)==0) continue;
+      string parts[];
+      int n = StringSplit(line, '\t', parts);
+      if(n<7) continue;
+      int sz=ArraySize(g_pendingClosePosId);
+      ArrayResize(g_pendingClosePosId, sz+1);
+      ArrayResize(g_pendingCloseOrderId, sz+1);
+      ArrayResize(g_pendingCloseTicket, sz+1);
+      ArrayResize(g_pendingCloseMessage, sz+1);
+      ArrayResize(g_pendingClosePrice, sz+1);
+      ArrayResize(g_pendingCloseDigits, sz+1);
+      ArrayResize(g_pendingCloseExtra, sz+1);
+      g_pendingClosePosId[sz]=(ulong)StringToInteger(parts[0]);
+      g_pendingCloseOrderId[sz]=parts[1];
+      g_pendingCloseTicket[sz]=parts[2];
+      g_pendingCloseMessage[sz]=parts[3];
+      g_pendingClosePrice[sz]=StringToDouble(parts[4]);
+      g_pendingCloseDigits[sz]=(int)StringToInteger(parts[5]);
+      g_pendingCloseExtra[sz]=parts[6];
+   }
+   FileClose(fh);
+}
+
+void QueuePendingCloseReport(ulong posId, string orderId, string ticket, string message, double price, int digits, string extraJson)
+{
+   int n=ArraySize(g_pendingClosePosId);
+   for(int i=0;i<n;i++)
+      if(g_pendingClosePosId[i]==posId && g_pendingCloseOrderId[i]==orderId)
+         return; // already queued for retry
+   ArrayResize(g_pendingClosePosId, n+1);
+   ArrayResize(g_pendingCloseOrderId, n+1);
+   ArrayResize(g_pendingCloseTicket, n+1);
+   ArrayResize(g_pendingCloseMessage, n+1);
+   ArrayResize(g_pendingClosePrice, n+1);
+   ArrayResize(g_pendingCloseDigits, n+1);
+   ArrayResize(g_pendingCloseExtra, n+1);
+   g_pendingClosePosId[n]=posId;
+   g_pendingCloseOrderId[n]=orderId;
+   g_pendingCloseTicket[n]=ticket;
+   g_pendingCloseMessage[n]=message;
+   g_pendingClosePrice[n]=price;
+   g_pendingCloseDigits[n]=digits;
+   g_pendingCloseExtra[n]=extraJson;
+   SavePendingCloseReports();
+}
+
+// Called from OnTimer() to keep retrying any closed-position outcome the
+// server hasn't confirmed yet.
+void RetryPendingCloseReports()
+{
+   int n=ArraySize(g_pendingClosePosId);
+   if(n==0) return;
+   bool keep[];
+   ArrayResize(keep, n);
+   bool anySucceeded=false;
+   for(int i=0;i<n;i++)
+   {
+      bool ok = PostStatus(g_pendingCloseOrderId[i],"FILLED",g_pendingCloseTicket[i],g_pendingCloseMessage[i],
+                            g_pendingClosePrice[i],g_pendingCloseDigits[i],g_pendingCloseExtra[i]);
+      keep[i] = !ok ? true : false;
+      if(ok)
+      {
+         anySucceeded = true;
+         MarkCloseReported(g_pendingClosePosId[i], g_pendingCloseOrderId[i]);
+         LogEvent("INFO","POSITION_CLOSE_RETRY_OK",g_pendingCloseOrderId[i],"position="+(string)g_pendingClosePosId[i]);
+      }
+   }
+   if(!anySucceeded) return;
+
+   ulong keepPosId[]; string keepOrderId[]; string keepTicket[]; string keepMessage[];
+   double keepPrice[]; int keepDigits[]; string keepExtra[];
+   for(int i=0;i<n;i++)
+   {
+      if(!keep[i]) continue;
+      int sz=ArraySize(keepPosId);
+      ArrayResize(keepPosId, sz+1); ArrayResize(keepOrderId, sz+1); ArrayResize(keepTicket, sz+1);
+      ArrayResize(keepMessage, sz+1); ArrayResize(keepPrice, sz+1); ArrayResize(keepDigits, sz+1);
+      ArrayResize(keepExtra, sz+1);
+      keepPosId[sz]=g_pendingClosePosId[i]; keepOrderId[sz]=g_pendingCloseOrderId[i]; keepTicket[sz]=g_pendingCloseTicket[i];
+      keepMessage[sz]=g_pendingCloseMessage[i]; keepPrice[sz]=g_pendingClosePrice[i]; keepDigits[sz]=g_pendingCloseDigits[i];
+      keepExtra[sz]=g_pendingCloseExtra[i];
+   }
+   ArrayCopy(g_pendingClosePosId, keepPosId); ArrayCopy(g_pendingCloseOrderId, keepOrderId);
+   ArrayCopy(g_pendingCloseTicket, keepTicket); ArrayCopy(g_pendingCloseMessage, keepMessage);
+   ArrayCopy(g_pendingClosePrice, keepPrice); ArrayCopy(g_pendingCloseDigits, keepDigits);
+   ArrayCopy(g_pendingCloseExtra, keepExtra);
+   SavePendingCloseReports();
+}
+
 // Closes the traceability loop: when a position opened by this bridge is
 // closed (SL/TP/manual/stop-out), push the realised result to the server so
 // the order record carries the actual broker outcome, not just "FILLED".
@@ -1971,13 +2235,17 @@ void ReportClosedOutcome(ulong deal)
    ulong posId = (ulong)HistoryDealGetInteger(deal, DEAL_POSITION_ID);
    if(posId==0) return;
    // Partial close: the position is still open, so there is no final outcome yet.
-   if(PositionSelectByTicket(posId)) return;
+   // DEAL_POSITION_ID is the stable position id, not necessarily its current
+   // ticket, so check open positions by identifier rather than ticket.
+   if(IsPositionIdOpen(posId)) return;
    if(!HistorySelectByPosition(posId)) return;
 
-   // Recover the bridge orderId + broker ticket from the opening deal/order,
-   // and aggregate every OUT deal so a close split across several deals is
-   // reported once, with the position's total realised result.
-   string orderId = "", openTicket = "";
+   // Recover every contributing bridge orderId + broker ticket from the
+   // opening deals (a netting account can merge several same-direction
+   // bridge orders into one position), and aggregate every OUT deal so a
+   // close split across several deals is reported once, with the position's
+   // total realised result attributed to each contributing order.
+   string orderIds[], openTickets[];
    double profit=0, swap=0, commission=0, closePrice=0;
    datetime closedAt=0;
    long reasonCode=-1;
@@ -1990,13 +2258,27 @@ void ReportClosedOutcome(ulong deal)
       long entry = (long)HistoryDealGetInteger(d, DEAL_ENTRY);
       if(entry==DEAL_ENTRY_IN)
       {
-         if(orderId=="")
+         // Opening deals can carry some or all of the broker's commission;
+         // include it here alongside the closing-deal commission below so
+         // accounts that charge commission on entry don't understate it.
+         commission += HistoryDealGetDouble(d, DEAL_COMMISSION);
+
+         string oid = ExtractOrderIdFromComment(HistoryDealGetString(d, DEAL_COMMENT));
+         ulong oTicket = (ulong)HistoryDealGetInteger(d, DEAL_ORDER);
+         if(oid=="" && oTicket>0 && HistoryOrderSelect(oTicket))
+            oid = ExtractOrderIdFromComment(HistoryOrderGetString(oTicket, ORDER_COMMENT));
+         if(oid!="")
          {
-            orderId = ExtractOrderIdFromComment(HistoryDealGetString(d, DEAL_COMMENT));
-            ulong oTicket = (ulong)HistoryDealGetInteger(d, DEAL_ORDER);
-            if(orderId=="" && oTicket>0 && HistoryOrderSelect(oTicket))
-               orderId = ExtractOrderIdFromComment(HistoryOrderGetString(oTicket, ORDER_COMMENT));
-            if(orderId!="") openTicket = (string)oTicket;
+            bool dup=false;
+            for(int k=0;k<ArraySize(orderIds);k++) if(orderIds[k]==oid) { dup=true; break; }
+            if(!dup)
+            {
+               int sz=ArraySize(orderIds);
+               ArrayResize(orderIds, sz+1);
+               ArrayResize(openTickets, sz+1);
+               orderIds[sz]=oid;
+               openTickets[sz]=(string)oTicket;
+            }
          }
          continue;
       }
@@ -2007,7 +2289,7 @@ void ReportClosedOutcome(ulong deal)
       datetime t  = (datetime)HistoryDealGetInteger(d, DEAL_TIME);
       if(t>=closedAt) { closedAt=t; closePrice=HistoryDealGetDouble(d, DEAL_PRICE); reasonCode=HistoryDealGetInteger(d, DEAL_REASON); }
    }
-   if(orderId=="") return;
+   if(ArraySize(orderIds)==0) return;
 
    int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
    string reason = (reasonCode==DEAL_REASON_SL ? "SL" : reasonCode==DEAL_REASON_TP ? "TP" :
@@ -2017,11 +2299,26 @@ void ReportClosedOutcome(ulong deal)
                   ",\"swap\":"+DoubleToString(swap,2)+",\"commission\":"+DoubleToString(commission,2)+
                   ",\"closedAt\":"+(string)((long)closedAt)+",\"positionId\":"+(string)posId+
                   ",\"closeReason\":\""+reason+"\"";
-   LogEvent("INFO","POSITION_CLOSED",orderId,"position="+(string)posId+" close="+DoubleToString(closePrice,digits)+
-            " profit="+DoubleToString(profit,2)+" reason="+reason);
-   // brokerTicket is the original order ticket (not the position id) so the
-   // server never overwrites the ticket recorded at fill time.
-   PostStatus(orderId,"FILLED",openTicket,"Position closed ("+reason+")",0.0,digits,extra);
+   string message = "Position closed ("+reason+")";
+
+   for(int k=0;k<ArraySize(orderIds);k++)
+   {
+      string orderId = orderIds[k];
+      string openTicket = openTickets[k];
+      if(IsCloseAlreadyReported(posId, orderId)) continue;
+      LogEvent("INFO","POSITION_CLOSED",orderId,"position="+(string)posId+" close="+DoubleToString(closePrice,digits)+
+               " profit="+DoubleToString(profit,2)+" reason="+reason);
+      // brokerTicket is the original order ticket (not the position id) so the
+      // server never overwrites the ticket recorded at fill time.
+      bool posted = PostStatus(orderId,"FILLED",openTicket,message,0.0,digits,extra);
+      if(posted)
+         MarkCloseReported(posId, orderId);
+      else
+      {
+         LogEvent("WARN","POSITION_CLOSE_POST_FAIL",orderId,"queued for retry, position="+(string)posId);
+         QueuePendingCloseReport(posId, orderId, openTicket, message, 0.0, digits, extra);
+      }
+   }
 }
 
 void OnTradeTransaction(const MqlTradeTransaction &trans,
@@ -2031,13 +2328,18 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    if(trans.type==TRADE_TRANSACTION_DEAL_ADD)
    {
       if(!HistoryDealSelect(trans.deal)) return;
-      if(!IsOwnMagic((long)HistoryDealGetInteger(trans.deal, DEAL_MAGIC))) return;
       long dealEntry = (long)HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
       if(dealEntry==DEAL_ENTRY_OUT || dealEntry==DEAL_ENTRY_OUT_BY)
       {
-         ReportClosedOutcome(trans.deal);
+         // Manual closes normally carry magic 0 even when the opening deal
+         // belongs to this EA, so ownership of a closing deal is decided by
+         // the position's own magic (via IsOwnPosition), not DEAL_MAGIC of
+         // this closing deal itself.
+         if(IsOwnPosition((ulong)HistoryDealGetInteger(trans.deal, DEAL_POSITION_ID)))
+            ReportClosedOutcome(trans.deal);
          return;
       }
+      if(!IsOwnMagic((long)HistoryDealGetInteger(trans.deal, DEAL_MAGIC))) return;
       if(dealEntry != DEAL_ENTRY_IN) return; // only new fills
 
       ulong orderTicket = (ulong)HistoryDealGetInteger(trans.deal, DEAL_ORDER);
@@ -2095,6 +2397,43 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    }
 }
 
+// Reconciliation for closures that happened while the EA was offline: scans
+// recent history for the latest closing deal of every own position, and lets
+// ReportClosedOutcome() (which already skips still-open positions and
+// already-reported order/position pairs) report any that were missed.
+void ReconcileMissedCloses()
+{
+   if(!InpReportClosedOutcomes) return;
+   if(!HistorySelect((datetime)((long)TimeCurrent()-PROCESSED_TTL_SECS), TimeCurrent())) return;
+
+   ulong seenPosId[];
+   ulong lastDealForPos[];
+   int total = HistoryDealsTotal();
+   for(int i=0; i<total; i++)
+   {
+      ulong d = HistoryDealGetTicket(i);
+      if(d==0) continue;
+      long entry = (long)HistoryDealGetInteger(d, DEAL_ENTRY);
+      if(entry!=DEAL_ENTRY_OUT && entry!=DEAL_ENTRY_OUT_BY) continue;
+      ulong posId = (ulong)HistoryDealGetInteger(d, DEAL_POSITION_ID);
+      if(posId==0 || !IsOwnPosition(posId)) continue;
+
+      int idx=-1;
+      for(int k=0;k<ArraySize(seenPosId);k++) if(seenPosId[k]==posId) { idx=k; break; }
+      if(idx<0)
+      {
+         idx=ArraySize(seenPosId);
+         ArrayResize(seenPosId, idx+1);
+         ArrayResize(lastDealForPos, idx+1);
+         seenPosId[idx]=posId;
+         lastDealForPos[idx]=d;
+      }
+      else if(d > lastDealForPos[idx]) lastDealForPos[idx]=d; // keep the most recent closing deal
+   }
+   for(int k=0;k<ArraySize(lastDealForPos);k++)
+      ReportClosedOutcome(lastDealForPos[k]);
+}
+
 int OnInit()
 {
    if(StringLen(InpBridgeKey) < 16)
@@ -2106,8 +2445,12 @@ int OnInit()
 
    LoadProcessedIds();
    LoadDailyState();
+   LoadReportedCloses();
+   LoadPendingCloseReports();
    RecomputeHaltState();
    ResetDailyTrackingIfNeeded();
+   RetryPendingCloseReports();
+   ReconcileMissedCloses();
 
    EventSetTimer(MathMax(1,InpPollSeconds));
 
@@ -2128,6 +2471,7 @@ void OnTimer()
 {
    ResetDailyTrackingIfNeeded();
    CheckDailyLossHalt();
+   RetryPendingCloseReports();
    PollAndExecute();
    ManageBreakEven();
    UpdateDashboard();
