@@ -411,6 +411,53 @@ test('Grid net P&L after costs drives the R-multiple, not the frictionless move'
   assert.equal(m.trades[0].rMultiple, -1, 'R-multiple must be derived from the net loss, not the gross +1R move');
 });
 
+test('Grid R risk uses position units, not lots scaled by contract size (EUR/USD regression)', () => {
+  const api = loadEngine();
+  /* One BUY leg stopped out exactly at its risk distance: entry 1.10000,
+     original stop 1.09900 (0.00100 risk), lotSize treated as position units
+     (see Grid P&L units memory) so the leg's P&L is -0.00100. On a
+     contractSize-100000 symbol like EUR/USD, multiplying the risk by
+     contractSize would shrink R by a factor of 100000 and round a full
+     stop-loss to 0R instead of -1R. */
+  const trades = [{
+    strategy: 'grid_demo', dir: 'BULL', result: 'LOSS',
+    entry: 1.10000, sl: 1.09900, tp: 1.11000, closedProfit: -0.00100,
+    gridLotSize: 1, gridFills: [{ qty: 1, entry: 1.10000, exit: 1.09900 }]
+  }];
+  const cfg = {
+    symbol: 'frxEURUSD', startSec: 0, endSec: 1, initialBalance: 1000,
+    sizingMode: 'lot', lotSize: 1
+  };
+  const m = api.computeBacktestMetrics(trades, cfg);
+  assert.equal(m.trades[0].rMultiple, -1, 'a full-stop loss on a contractSize=100000 symbol must still round to -1R');
+});
+
+test('Grid R sums each filled leg\'s risk at the basket\'s initial stop, not first-entry/final-stop', () => {
+  const api = loadEngine();
+  /* Two-leg basket: leg1 at 100, leg2 at 99 (price moved against the BUY
+     before the grid added a second leg), both opened against the basket's
+     original stop at 90. The stop is later moved to breakeven (99.5) once
+     in profit, so first-entry/final-stop risk (100-99.5=0.5) would badly
+     overstate R; the real risk, summed per leg at the original stop, is
+     (100-90)*1 + (99-90)*1 = 19. */
+  const history = [{
+    dir: 'BULL', result: 'WIN', entry: 100, sl: 99.5, tp: 110, closedProfit: 2,
+    lotSize: 1, initialStopLoss: 90,
+    fills: [{ qty: 1, entry: 100, exit: 110 }, { qty: 1, entry: 99, exit: 110 }]
+  }];
+  const strategy = api.registerBacktestStrategy({ id: 'grid_demo', getHistory: () => history });
+  const sink = [];
+  api._btHarvest(strategy, sink, { epoch: 100 });
+  assert.equal(sink[0].initialStopLoss, 90, '_btHarvest must carry the basket\'s original stop through to the harvested trade');
+
+  const cfg = {
+    symbol: 'R_100', startSec: 0, endSec: 1, initialBalance: 1000,
+    sizingMode: 'lot', lotSize: 1
+  };
+  const m = api.computeBacktestMetrics(sink, cfg);
+  assert.equal(m.trades[0].rMultiple, +(2 / 19).toFixed(3), 'R must be net P&L over the sum of each leg\'s risk at the original stop');
+});
+
 test('every live side effect is gated behind _btSilent', () => {
   for (const fn of ['addLog', 'showToast', 'drawChart', 'executeAutoTrade',
                     'sendTelegramMessage', 'sendTelegramPhoto', 'renderStrategyAlerts',

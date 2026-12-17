@@ -207,6 +207,18 @@ string ExtractOrderIdFromComment(const string comment)
    return StringSubstr(comment, 0, MT5_ORDER_ID_LEN);
 }
 
+// True only for a comment this EA itself could have produced: ExtractOrderIdFromComment()
+// returns *any* short comment verbatim, so a manual deal with an unrelated
+// (e.g. broker-default or user-typed) comment of MT5_ORDER_ID_LEN characters
+// or fewer would otherwise be misread as a genuine bridge orderId. Bridge
+// orderIds are always exactly MT5_ORDER_ID_LEN characters and start with the
+// "mt5_" prefix minted by api/mt5/signal.php, so require both before treating
+// a deal as bridge-owned.
+bool IsBridgeOrderId(const string oid)
+{
+   return StringLen(oid)==MT5_ORDER_ID_LEN && StringSubstr(oid,0,4)=="mt5_";
+}
+
 // Starts-with comparison used everywhere this EA checks "does this
 // position/order's comment belong to this orderId" — tolerant of any tag
 // (strategy code, legacy opp/norm, or none at all) following the orderId.
@@ -258,7 +270,11 @@ int      g_processedDigits[];
 // permanently lose the broker outcome) are retried from OnTimer() until the
 // server confirms receipt. One position can report to several contributing
 // orders (see ReportClosedOutcome), so each pending record is keyed by
-// positionId+orderId.
+// positionId+orderId. An explicit lifecycle refusal (the order is already
+// EXPIRED/CANCELLED server-side and will never accept a FILLED outcome) is
+// logged and dropped from this queue instead of being retried forever; a
+// transient failure instead backs off exponentially via g_pendingCloseRetryCount
+// / g_pendingCloseNextRetryAt so a down server isn't hammered every timer tick.
 ulong    g_pendingClosePosId[];
 string   g_pendingCloseOrderId[];
 string   g_pendingCloseTicket[];
@@ -266,6 +282,8 @@ string   g_pendingCloseMessage[];
 double   g_pendingClosePrice[];
 int      g_pendingCloseDigits[];
 string   g_pendingCloseExtra[];
+int      g_pendingCloseRetryCount[];
+datetime g_pendingCloseNextRetryAt[];
 
 // positionId+orderId pairs already confirmed delivered, so a closed position
 // re-seen by the init-time reconciliation scan isn't re-reported forever.
@@ -768,8 +786,17 @@ int ParseOrders(string json, BridgeOrder &out[])
 // transition), so callers that must not silently lose a report (e.g.
 // closed-position outcomes) can persist/retry on failure instead of
 // treating a logged warning as sufficient.
-bool PostStatus(string orderId, string status, string brokerTicket, string message, double filledPrice=0.0, int digits=-1, string extraJson="")
+//
+// On failure, `outIgnoredReason` is populated with the server's explicit
+// lifecycle-refusal reason (e.g. "order already finalized; status update
+// ignored to prevent lifecycle revert") when the response carried one, and
+// left empty for every transient failure (network error, non-200, or an
+// applied:0 response with no explicit reason, such as a missing orderId) —
+// callers use this to tell a permanent refusal apart from something worth
+// retrying.
+bool PostStatus(string orderId, string status, string brokerTicket, string message, double filledPrice, int digits, string extraJson, string &outIgnoredReason)
 {
+   outIgnoredReason="";
    int fmtDigits = (digits>=0) ? digits : _Digits;
    string base = TrimSlash(InpBaseUrl);
    string url  = base + "/api/mt5/status.php";
@@ -817,12 +844,26 @@ bool PostStatus(string orderId, string status, string brokerTicket, string messa
    int applied = JsonGetInt(resp,"applied",0);
    if(applied<=0)
    {
+      // status.php reports an explicit lifecycle refusal (e.g. this order
+      // is already EXPIRED/CANCELLED and will never accept a later FILLED
+      // outcome) via ignoredRevertAttempts[].reason. Surface that reason so
+      // callers can stop retrying a report the server will never apply,
+      // instead of reposting it forever.
+      outIgnoredReason = JsonGetString(resp,"reason");
       LogEvent("ERROR","STATUS_POST_NOT_APPLIED",orderId,"endpoint="+url+" status="+status+" responseBody="+resp);
       return false;
    }
 
    LogEvent("INFO","STATUS_POST_OK",orderId,"endpoint="+url+" status="+status+" ticket="+brokerTicket+" responseBody="+resp);
    return true;
+}
+
+// Convenience wrapper for the many callers that don't need to distinguish a
+// permanent lifecycle refusal from a transient failure.
+bool PostStatus(string orderId, string status, string brokerTicket, string message, double filledPrice=0.0, int digits=-1, string extraJson="")
+{
+   string ignoredReason;
+   return PostStatus(orderId,status,brokerTicket,message,filledPrice,digits,extraJson,ignoredReason);
 }
 
 //============================ Risk / validation ===============================
@@ -2136,7 +2177,8 @@ void SavePendingCloseReports()
    for(int i=0;i<n;i++)
       FileWrite(fh, (string)g_pendingClosePosId[i]+"\t"+g_pendingCloseOrderId[i]+"\t"+g_pendingCloseTicket[i]+"\t"+
                     g_pendingCloseMessage[i]+"\t"+DoubleToString(g_pendingClosePrice[i],8)+"\t"+
-                    (string)g_pendingCloseDigits[i]+"\t"+g_pendingCloseExtra[i]);
+                    (string)g_pendingCloseDigits[i]+"\t"+g_pendingCloseExtra[i]+"\t"+
+                    (string)g_pendingCloseRetryCount[i]+"\t"+(string)g_pendingCloseNextRetryAt[i]);
    FileClose(fh);
 }
 
@@ -2149,6 +2191,8 @@ void LoadPendingCloseReports()
    ArrayResize(g_pendingClosePrice,0);
    ArrayResize(g_pendingCloseDigits,0);
    ArrayResize(g_pendingCloseExtra,0);
+   ArrayResize(g_pendingCloseRetryCount,0);
+   ArrayResize(g_pendingCloseNextRetryAt,0);
    int fh = FileOpen(PendingClosesFileName(), FILE_READ|FILE_TXT|FILE_ANSI|FILE_SHARE_READ);
    if(fh==INVALID_HANDLE) return;
    while(!FileIsEnding(fh))
@@ -2166,6 +2210,8 @@ void LoadPendingCloseReports()
       ArrayResize(g_pendingClosePrice, sz+1);
       ArrayResize(g_pendingCloseDigits, sz+1);
       ArrayResize(g_pendingCloseExtra, sz+1);
+      ArrayResize(g_pendingCloseRetryCount, sz+1);
+      ArrayResize(g_pendingCloseNextRetryAt, sz+1);
       g_pendingClosePosId[sz]=(ulong)StringToInteger(parts[0]);
       g_pendingCloseOrderId[sz]=parts[1];
       g_pendingCloseTicket[sz]=parts[2];
@@ -2173,6 +2219,10 @@ void LoadPendingCloseReports()
       g_pendingClosePrice[sz]=StringToDouble(parts[4]);
       g_pendingCloseDigits[sz]=(int)StringToInteger(parts[5]);
       g_pendingCloseExtra[sz]=parts[6];
+      // Older queue files predate the retry backoff columns; treat those
+      // rows as immediately due with no prior attempts.
+      g_pendingCloseRetryCount[sz]=(n>7) ? (int)StringToInteger(parts[7]) : 0;
+      g_pendingCloseNextRetryAt[sz]=(n>8) ? (datetime)StringToInteger(parts[8]) : 0;
    }
    FileClose(fh);
 }
@@ -2190,6 +2240,8 @@ void QueuePendingCloseReport(ulong posId, string orderId, string ticket, string 
    ArrayResize(g_pendingClosePrice, n+1);
    ArrayResize(g_pendingCloseDigits, n+1);
    ArrayResize(g_pendingCloseExtra, n+1);
+   ArrayResize(g_pendingCloseRetryCount, n+1);
+   ArrayResize(g_pendingCloseNextRetryAt, n+1);
    g_pendingClosePosId[n]=posId;
    g_pendingCloseOrderId[n]=orderId;
    g_pendingCloseTicket[n]=ticket;
@@ -2197,7 +2249,20 @@ void QueuePendingCloseReport(ulong posId, string orderId, string ticket, string 
    g_pendingClosePrice[n]=price;
    g_pendingCloseDigits[n]=digits;
    g_pendingCloseExtra[n]=extraJson;
+   g_pendingCloseRetryCount[n]=0;
+   g_pendingCloseNextRetryAt[n]=0;
    SavePendingCloseReports();
+}
+
+// Exponential backoff for transient PostStatus() failures (network error,
+// non-200, or an applied:0 response with no explicit refusal reason): 5s,
+// 10s, 20s... capped at 5 minutes, so a down server is polled with
+// increasing patience instead of being hammered every OnTimer() tick.
+int PendingCloseBackoffSeconds(int retryCount)
+{
+   int capped = (retryCount>10) ? 10 : retryCount;
+   double delay = 5.0 * MathPow(2.0, capped);
+   return (int)MathMin(delay, 300.0);
 }
 
 // Called from OnTimer() to keep retrying any closed-position outcome the
@@ -2208,33 +2273,60 @@ void RetryPendingCloseReports()
    if(n==0) return;
    bool keep[];
    ArrayResize(keep, n);
-   bool anySucceeded=false;
+   bool anyChanged=false;
+   datetime now=TimeCurrent();
    for(int i=0;i<n;i++)
    {
+      if(g_pendingCloseNextRetryAt[i]>now)
+      {
+         keep[i]=true; // backoff window not elapsed yet; leave queued untouched
+         continue;
+      }
+      string ignoredReason;
       bool ok = PostStatus(g_pendingCloseOrderId[i],"FILLED",g_pendingCloseTicket[i],g_pendingCloseMessage[i],
-                            g_pendingClosePrice[i],g_pendingCloseDigits[i],g_pendingCloseExtra[i]);
-      keep[i] = !ok ? true : false;
+                            g_pendingClosePrice[i],g_pendingCloseDigits[i],g_pendingCloseExtra[i],ignoredReason);
       if(ok)
       {
-         anySucceeded = true;
+         keep[i]=false;
+         anyChanged=true;
          MarkCloseReported(g_pendingClosePosId[i], g_pendingCloseOrderId[i]);
          LogEvent("INFO","POSITION_CLOSE_RETRY_OK",g_pendingCloseOrderId[i],"position="+(string)g_pendingClosePosId[i]);
       }
+      else if(StringLen(ignoredReason)>0)
+      {
+         // The server explicitly refused this report (e.g. the order is
+         // already EXPIRED/CANCELLED and will never accept a FILLED
+         // outcome). Reposting it on every timer tick can't change that
+         // outcome, so drop it from the active queue; the log entry below
+         // is the record for manual reconciliation.
+         keep[i]=false;
+         anyChanged=true;
+         LogEvent("ERROR","POSITION_CLOSE_REFUSED",g_pendingCloseOrderId[i],
+                  "position="+(string)g_pendingClosePosId[i]+" reason="+ignoredReason);
+      }
+      else
+      {
+         keep[i]=true;
+         anyChanged=true; // retry bookkeeping (count/backoff) still needs saving
+         g_pendingCloseRetryCount[i]=g_pendingCloseRetryCount[i]+1;
+         g_pendingCloseNextRetryAt[i]=now+PendingCloseBackoffSeconds(g_pendingCloseRetryCount[i]);
+      }
    }
-   if(!anySucceeded) return;
+   if(!anyChanged) return;
 
    ulong keepPosId[]; string keepOrderId[]; string keepTicket[]; string keepMessage[];
    double keepPrice[]; int keepDigits[]; string keepExtra[];
+   int keepRetryCount[]; datetime keepNextRetryAt[];
    for(int i=0;i<n;i++)
    {
       if(!keep[i]) continue;
       int sz=ArraySize(keepPosId);
       ArrayResize(keepPosId, sz+1); ArrayResize(keepOrderId, sz+1); ArrayResize(keepTicket, sz+1);
       ArrayResize(keepMessage, sz+1); ArrayResize(keepPrice, sz+1); ArrayResize(keepDigits, sz+1);
-      ArrayResize(keepExtra, sz+1);
+      ArrayResize(keepExtra, sz+1); ArrayResize(keepRetryCount, sz+1); ArrayResize(keepNextRetryAt, sz+1);
       keepPosId[sz]=g_pendingClosePosId[i]; keepOrderId[sz]=g_pendingCloseOrderId[i]; keepTicket[sz]=g_pendingCloseTicket[i];
       keepMessage[sz]=g_pendingCloseMessage[i]; keepPrice[sz]=g_pendingClosePrice[i]; keepDigits[sz]=g_pendingCloseDigits[i];
-      keepExtra[sz]=g_pendingCloseExtra[i];
+      keepExtra[sz]=g_pendingCloseExtra[i]; keepRetryCount[sz]=g_pendingCloseRetryCount[i]; keepNextRetryAt[sz]=g_pendingCloseNextRetryAt[i];
    }
    ArrayResize(g_pendingClosePosId, ArraySize(keepPosId));
    ArrayResize(g_pendingCloseOrderId, ArraySize(keepOrderId));
@@ -2243,10 +2335,13 @@ void RetryPendingCloseReports()
    ArrayResize(g_pendingClosePrice, ArraySize(keepPrice));
    ArrayResize(g_pendingCloseDigits, ArraySize(keepDigits));
    ArrayResize(g_pendingCloseExtra, ArraySize(keepExtra));
+   ArrayResize(g_pendingCloseRetryCount, ArraySize(keepRetryCount));
+   ArrayResize(g_pendingCloseNextRetryAt, ArraySize(keepNextRetryAt));
    ArrayCopy(g_pendingClosePosId, keepPosId); ArrayCopy(g_pendingCloseOrderId, keepOrderId);
    ArrayCopy(g_pendingCloseTicket, keepTicket); ArrayCopy(g_pendingCloseMessage, keepMessage);
    ArrayCopy(g_pendingClosePrice, keepPrice); ArrayCopy(g_pendingCloseDigits, keepDigits);
-   ArrayCopy(g_pendingCloseExtra, keepExtra);
+   ArrayCopy(g_pendingCloseExtra, keepExtra); ArrayCopy(g_pendingCloseRetryCount, keepRetryCount);
+   ArrayCopy(g_pendingCloseNextRetryAt, keepNextRetryAt);
    SavePendingCloseReports();
 }
 
@@ -2270,9 +2365,19 @@ void ReportClosedOutcome(ulong deal)
    // opening deals (a netting account can merge several same-direction
    // bridge orders into one position), and aggregate every OUT deal so a
    // close split across several deals is reported once, with the position's
-   // total realised result attributed to each contributing order.
+   // realised result attributed to each contributing order.
+   //
+   // A netting position can also merge a *manual* trade into an order this
+   // bridge placed (same symbol/direction, opened or added to outside the
+   // bridge). Crediting/blaming the bridge order with the manual leg's
+   // share of the position's P&L would misstate its real result, so the
+   // scan below tracks the opening volume contributed by recognized bridge
+   // deals (IsBridgeOrderId()) separately from the position's total opening
+   // volume, and scales the reported P&L down to the bridge-owned fraction
+   // whenever a non-bridge leg is present.
    string orderIds[], openTickets[];
    double profit=0, swap=0, commission=0, closePrice=0;
+   double bridgeInVolume=0, totalInVolume=0;
    datetime closedAt=0;
    long reasonCode=-1;
    string symbol = HistoryDealGetString(deal, DEAL_SYMBOL);
@@ -2284,27 +2389,30 @@ void ReportClosedOutcome(ulong deal)
       long entry = (long)HistoryDealGetInteger(d, DEAL_ENTRY);
       if(entry==DEAL_ENTRY_IN)
       {
+         double inVolume = HistoryDealGetDouble(d, DEAL_VOLUME);
+         totalInVolume += inVolume;
+
+         string oid = ExtractOrderIdFromComment(HistoryDealGetString(d, DEAL_COMMENT));
+         ulong oTicket = (ulong)HistoryDealGetInteger(d, DEAL_ORDER);
+         if(!IsBridgeOrderId(oid) && oTicket>0 && HistoryOrderSelect(oTicket))
+            oid = ExtractOrderIdFromComment(HistoryOrderGetString(oTicket, ORDER_COMMENT));
+         if(!IsBridgeOrderId(oid)) continue; // not this bridge's deal (manual or unrecognized comment)
+
          // Opening deals can carry some or all of the broker's commission;
          // include it here alongside the closing-deal commission below so
          // accounts that charge commission on entry don't understate it.
          commission += HistoryDealGetDouble(d, DEAL_COMMISSION);
+         bridgeInVolume += inVolume;
 
-         string oid = ExtractOrderIdFromComment(HistoryDealGetString(d, DEAL_COMMENT));
-         ulong oTicket = (ulong)HistoryDealGetInteger(d, DEAL_ORDER);
-         if(oid=="" && oTicket>0 && HistoryOrderSelect(oTicket))
-            oid = ExtractOrderIdFromComment(HistoryOrderGetString(oTicket, ORDER_COMMENT));
-         if(oid!="")
+         bool dup=false;
+         for(int k=0;k<ArraySize(orderIds);k++) if(orderIds[k]==oid) { dup=true; break; }
+         if(!dup)
          {
-            bool dup=false;
-            for(int k=0;k<ArraySize(orderIds);k++) if(orderIds[k]==oid) { dup=true; break; }
-            if(!dup)
-            {
-               int sz=ArraySize(orderIds);
-               ArrayResize(orderIds, sz+1);
-               ArrayResize(openTickets, sz+1);
-               orderIds[sz]=oid;
-               openTickets[sz]=(string)oTicket;
-            }
+            int sz=ArraySize(orderIds);
+            ArrayResize(orderIds, sz+1);
+            ArrayResize(openTickets, sz+1);
+            orderIds[sz]=oid;
+            openTickets[sz]=(string)oTicket;
          }
          continue;
       }
@@ -2316,6 +2424,21 @@ void ReportClosedOutcome(ulong deal)
       if(t>=closedAt) { closedAt=t; closePrice=HistoryDealGetDouble(d, DEAL_PRICE); reasonCode=HistoryDealGetInteger(d, DEAL_REASON); }
    }
    if(ArraySize(orderIds)==0) return;
+
+   bool positionMixed = totalInVolume>0 && bridgeInVolume>0 && bridgeInVolume<totalInVolume;
+   if(positionMixed)
+   {
+      // Scale the position-wide outcome down to the volume this bridge
+      // actually contributed, so a manual leg merged into the same netted
+      // position isn't reported as the bridge order's own P&L/fees.
+      double bridgeShare = bridgeInVolume / totalInVolume;
+      profit     *= bridgeShare;
+      swap       *= bridgeShare;
+      commission *= bridgeShare;
+      LogEvent("WARN","POSITION_CLOSE_MIXED",orderIds[0],
+               "position="+(string)posId+" bridgeVolume="+DoubleToString(bridgeInVolume,2)+
+               " totalVolume="+DoubleToString(totalInVolume,2)+" — scaling outcome to bridge-owned share");
+   }
 
    int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
    string reason = (reasonCode==DEAL_REASON_SL ? "SL" : reasonCode==DEAL_REASON_TP ? "TP" :

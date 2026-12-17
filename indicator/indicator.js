@@ -29663,21 +29663,28 @@ function computeBacktestMetrics(trades, cfg) {
 
     /* Net R-multiple after costs: realised move (incl. cost drag) / initial risk. */
     let rMultiple = null;
-    if (riskDist > 0) {
-      let netMove;
-      if (units > 0) {
-        netMove = pnl / units;
-      } else if (Number.isFinite(sig.closedProfit) && contractSize > 0 && Number.isFinite(sig.gridLotSize) && sig.gridLotSize > 0) {
-        /* Grid trades carry units=0 (P&L is pre-computed), so the generic
-           pnl/units path can't be used. Derive R from net P&L divided by
-           the basket's monetary risk (riskDist in price terms converted to
-           money via the basket's lot size), so after-cost expectancy can't
-           retain the sign of the frictionless exit-price move. */
-        const riskUnits = sig.gridLotSize * contractSize;
-        netMove = pnl / riskUnits;
-      } else {
-        netMove = backtestDirSign(sig.dir) * (exit - entry);
+    if (Number.isFinite(sig.closedProfit) && Array.isArray(sig.gridFills) && sig.gridFills.length && Number.isFinite(sig.gridLotSize) && sig.gridLotSize > 0) {
+      /* Grid baskets add legs at different prices and move `sl` to
+         breakeven once in profit, so the first-entry/final-stop risk
+         distance (riskDist above) misstates the money actually at risk.
+         Sum each filled leg's risk at the basket's original (pre-breakeven)
+         stop instead (initialStopLoss, falling back to the harvested sl for
+         older trade records that never captured it), in the same
+         position-unit basis as P&L (gridLotSize * leg qty, with no
+         contractSize factor — see fillUnits above), so after-cost
+         expectancy reflects the real R risked rather than being shrunk by
+         the contract size. */
+      const riskStop = Number.isFinite(sig.initialStopLoss) ? sig.initialStopLoss : sl;
+      let legRisk = 0;
+      for (const fill of sig.gridFills) {
+        legRisk += Math.abs(fill.entry - riskStop) * fill.qty * sig.gridLotSize;
       }
+      if (legRisk > 0) {
+        rMultiple = +(pnl / legRisk).toFixed(3);
+        sumR += rMultiple; rCount++;
+      }
+    } else if (riskDist > 0) {
+      const netMove = units > 0 ? pnl / units : backtestDirSign(sig.dir) * (exit - entry);
       rMultiple = +(netMove / riskDist).toFixed(3);
       sumR += rMultiple; rCount++;
     }
@@ -29794,6 +29801,7 @@ function _btHarvest(strategy, sink, candle) {
       closedProfit: Number.isFinite(s.closedProfit) ? s.closedProfit : null,
       gridLotSize: Number.isFinite(s.lotSize) ? s.lotSize : null,
       gridFills: Array.isArray(s.fills) ? s.fills.slice() : null,
+      initialStopLoss: Number.isFinite(s.initialStopLoss) ? s.initialStopLoss : null,
       epoch: s.epoch || null,
       exitEpoch: candle ? candle.epoch : null,
       ambiguous: s._ambiguous === true,
@@ -30109,6 +30117,7 @@ async function _btReplayStrategy(strategy, data, fromEpoch, onProgress, opposite
           closedProfit: Number.isFinite(s.closedProfit) ? s.closedProfit : null,
           gridLotSize: Number.isFinite(s.lotSize) ? s.lotSize : null,
           gridFills: Array.isArray(s.fills) ? s.fills.slice() : null,
+          initialStopLoss: Number.isFinite(s.initialStopLoss) ? s.initialStopLoss : null,
           epoch: s.epoch || null,
           exitEpoch: data.length > 0 ? data[data.length - 1].epoch : null
         });
