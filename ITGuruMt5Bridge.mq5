@@ -2178,7 +2178,7 @@ void SavePendingCloseReports()
       FileWrite(fh, (string)g_pendingClosePosId[i]+"\t"+g_pendingCloseOrderId[i]+"\t"+g_pendingCloseTicket[i]+"\t"+
                     g_pendingCloseMessage[i]+"\t"+DoubleToString(g_pendingClosePrice[i],8)+"\t"+
                     (string)g_pendingCloseDigits[i]+"\t"+g_pendingCloseExtra[i]+"\t"+
-                    (string)g_pendingCloseRetryCount[i]+"\t"+(string)g_pendingCloseNextRetryAt[i]);
+                    (string)g_pendingCloseRetryCount[i]+"\t"+(string)((long)g_pendingCloseNextRetryAt[i]));
    FileClose(fh);
 }
 
@@ -2274,7 +2274,11 @@ void RetryPendingCloseReports()
    bool keep[];
    ArrayResize(keep, n);
    bool anyChanged=false;
-   datetime now=TimeCurrent();
+   // TimeCurrent() is the last received quote time, which freezes while
+   // quotes are stopped (weekend/disconnect), so a retry deadline computed
+   // from it would never become due even after the server recovers. Use
+   // TimeGMT(), which tracks the terminal's own clock regardless of ticks.
+   datetime now=TimeGMT();
    for(int i=0;i<n;i++)
    {
       if(g_pendingCloseNextRetryAt[i]>now)
@@ -2369,14 +2373,18 @@ void ReportClosedOutcome(ulong deal)
    //
    // A netting position can also merge a *manual* trade into an order this
    // bridge placed (same symbol/direction, opened or added to outside the
-   // bridge). Crediting/blaming the bridge order with the manual leg's
-   // share of the position's P&L would misstate its real result, so the
-   // scan below tracks the opening volume contributed by recognized bridge
-   // deals (IsBridgeOrderId()) separately from the position's total opening
-   // volume, and scales the reported P&L down to the bridge-owned fraction
-   // whenever a non-bridge leg is present.
+   // bridge), or merge several bridge orders with different entry prices.
+   // Scaling the position-wide P&L by an aggregate volume share would still
+   // misstate any order whose own entry price differs from the position's
+   // volume-weighted average, and would report the same combined amount to
+   // every contributing order. So each order's own opening volume and
+   // volume-weighted entry price are tracked here and used below to compute
+   // that order's own result via OrderCalcProfit(), independent of any other
+   // leg (bridge or manual) merged into the same netted position.
    string orderIds[], openTickets[];
-   double profit=0, swap=0, commission=0, closePrice=0;
+   double orderVolume[], orderEntryPriceVolSum[], orderOpenCommission[];
+   long orderDealType[];
+   double swap=0, closeCommission=0, closePrice=0;
    double bridgeInVolume=0, totalInVolume=0;
    datetime closedAt=0;
    long reasonCode=-1;
@@ -2398,56 +2406,52 @@ void ReportClosedOutcome(ulong deal)
             oid = ExtractOrderIdFromComment(HistoryOrderGetString(oTicket, ORDER_COMMENT));
          if(!IsBridgeOrderId(oid)) continue; // not this bridge's deal (manual or unrecognized comment)
 
-         // Opening deals can carry some or all of the broker's commission;
-         // include it here alongside the closing-deal commission below so
-         // accounts that charge commission on entry don't understate it.
-         commission += HistoryDealGetDouble(d, DEAL_COMMISSION);
          bridgeInVolume += inVolume;
 
-         bool dup=false;
-         for(int k=0;k<ArraySize(orderIds);k++) if(orderIds[k]==oid) { dup=true; break; }
-         if(!dup)
+         int idx=-1;
+         for(int k=0;k<ArraySize(orderIds);k++) if(orderIds[k]==oid) { idx=k; break; }
+         if(idx<0)
          {
-            int sz=ArraySize(orderIds);
-            ArrayResize(orderIds, sz+1);
-            ArrayResize(openTickets, sz+1);
-            orderIds[sz]=oid;
-            openTickets[sz]=(string)oTicket;
+            idx=ArraySize(orderIds);
+            ArrayResize(orderIds, idx+1);
+            ArrayResize(openTickets, idx+1);
+            ArrayResize(orderVolume, idx+1);
+            ArrayResize(orderEntryPriceVolSum, idx+1);
+            ArrayResize(orderOpenCommission, idx+1);
+            ArrayResize(orderDealType, idx+1);
+            orderIds[idx]=oid;
+            openTickets[idx]=(string)oTicket;
+            orderVolume[idx]=0;
+            orderEntryPriceVolSum[idx]=0;
+            orderOpenCommission[idx]=0;
+            orderDealType[idx]=(long)HistoryDealGetInteger(d, DEAL_TYPE);
          }
+         // Track this order's own opening volume and volume-weighted entry
+         // price (a pending order can fill across more than one deal), plus
+         // whatever commission the broker charged on entry for it alone —
+         // that commission already belongs to this order and must not be
+         // diluted by, or taken from, any other leg's volume.
+         orderVolume[idx] += inVolume;
+         orderEntryPriceVolSum[idx] += HistoryDealGetDouble(d, DEAL_PRICE)*inVolume;
+         orderOpenCommission[idx] += HistoryDealGetDouble(d, DEAL_COMMISSION);
          continue;
       }
       if(entry!=DEAL_ENTRY_OUT && entry!=DEAL_ENTRY_OUT_BY) continue;
-      profit     += HistoryDealGetDouble(d, DEAL_PROFIT);
-      swap       += HistoryDealGetDouble(d, DEAL_SWAP);
-      commission += HistoryDealGetDouble(d, DEAL_COMMISSION);
+      swap            += HistoryDealGetDouble(d, DEAL_SWAP);
+      closeCommission += HistoryDealGetDouble(d, DEAL_COMMISSION);
       datetime t  = (datetime)HistoryDealGetInteger(d, DEAL_TIME);
       if(t>=closedAt) { closedAt=t; closePrice=HistoryDealGetDouble(d, DEAL_PRICE); reasonCode=HistoryDealGetInteger(d, DEAL_REASON); }
    }
    if(ArraySize(orderIds)==0) return;
 
-   bool positionMixed = totalInVolume>0 && bridgeInVolume>0 && bridgeInVolume<totalInVolume;
-   if(positionMixed)
-   {
-      // Scale the position-wide outcome down to the volume this bridge
-      // actually contributed, so a manual leg merged into the same netted
-      // position isn't reported as the bridge order's own P&L/fees.
-      double bridgeShare = bridgeInVolume / totalInVolume;
-      profit     *= bridgeShare;
-      swap       *= bridgeShare;
-      commission *= bridgeShare;
+   if(totalInVolume>0 && bridgeInVolume>0 && bridgeInVolume<totalInVolume)
       LogEvent("WARN","POSITION_CLOSE_MIXED",orderIds[0],
                "position="+(string)posId+" bridgeVolume="+DoubleToString(bridgeInVolume,2)+
-               " totalVolume="+DoubleToString(totalInVolume,2)+" — scaling outcome to bridge-owned share");
-   }
+               " totalVolume="+DoubleToString(totalInVolume,2)+" — allocating outcome per order");
 
    int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
    string reason = (reasonCode==DEAL_REASON_SL ? "SL" : reasonCode==DEAL_REASON_TP ? "TP" :
                     reasonCode==DEAL_REASON_SO ? "STOPOUT" : reasonCode==DEAL_REASON_EXPERT ? "EXPERT" : "MANUAL");
-
-   string extra = "\"closePrice\":"+DoubleToString(closePrice,digits)+",\"profit\":"+DoubleToString(profit,2)+
-                  ",\"swap\":"+DoubleToString(swap,2)+",\"commission\":"+DoubleToString(commission,2)+
-                  ",\"closedAt\":"+(string)((long)closedAt)+",\"positionId\":"+(string)posId+
-                  ",\"closeReason\":\""+reason+"\"";
    string message = "Position closed ("+reason+")";
 
    for(int k=0;k<ArraySize(orderIds);k++)
@@ -2455,8 +2459,31 @@ void ReportClosedOutcome(ulong deal)
       string orderId = orderIds[k];
       string openTicket = openTickets[k];
       if(IsCloseAlreadyReported(posId, orderId)) continue;
+
+      // This order's own result, computed from its own entry price and the
+      // volume it actually contributed — never from the position's blended
+      // average entry price, which would reverse or misstate it whenever
+      // another leg (bridge or manual) entered at a different price.
+      double avgEntryPrice = orderEntryPriceVolSum[k] / orderVolume[k];
+      ENUM_ORDER_TYPE calcType = (orderDealType[k]==DEAL_TYPE_SELL) ? ORDER_TYPE_SELL : ORDER_TYPE_BUY;
+      double orderProfit=0;
+      if(!OrderCalcProfit(calcType, symbol, orderVolume[k], avgEntryPrice, closePrice, orderProfit))
+         orderProfit = 0;
+      // The closing commission is position-wide (charged once on the whole
+      // close), so split it across contributing orders by their own share
+      // of the opening volume; the entry commission already belongs solely
+      // to this order and is added on top, unscaled.
+      double orderCommission = orderOpenCommission[k];
+      if(totalInVolume>0)
+         orderCommission += closeCommission * (orderVolume[k] / totalInVolume);
+
+      string extra = "\"closePrice\":"+DoubleToString(closePrice,digits)+",\"profit\":"+DoubleToString(orderProfit,2)+
+                     ",\"swap\":"+DoubleToString(swap,2)+",\"commission\":"+DoubleToString(orderCommission,2)+
+                     ",\"closedAt\":"+(string)((long)closedAt)+",\"positionId\":"+(string)posId+
+                     ",\"closeReason\":\""+reason+"\"";
+
       LogEvent("INFO","POSITION_CLOSED",orderId,"position="+(string)posId+" close="+DoubleToString(closePrice,digits)+
-               " profit="+DoubleToString(profit,2)+" reason="+reason);
+               " profit="+DoubleToString(orderProfit,2)+" reason="+reason);
       // brokerTicket is the original order ticket (not the position id) so the
       // server never overwrites the ticket recorded at fill time.
       bool posted = PostStatus(orderId,"FILLED",openTicket,message,0.0,digits,extra);
