@@ -4408,6 +4408,7 @@ function gridV2_realizeFraction(signal, fractionOfCurrent, exitPrice) {
     const pnlPerUnit = signal.dir === "BUY" ? (exitPrice - leg.entry) : (leg.entry - exitPrice);
     realized += pnlPerUnit * signal.lotSize * qty;
     leg.remaining = Math.max(0, leg.remaining - qty);
+    if (Array.isArray(signal.fills)) signal.fills.push({ entry: leg.entry, exit: exitPrice, qty });
   }
   signal.realizedProfit += realized;
   gridV2_refreshSignalLevels(signal);
@@ -4420,6 +4421,7 @@ function gridV2_closeAll(signal, exitPrice) {
     if (leg.remaining <= 0) continue;
     const pnlPerUnit = signal.dir === "BUY" ? (exitPrice - leg.entry) : (leg.entry - exitPrice);
     realized += pnlPerUnit * signal.lotSize * leg.remaining;
+    if (Array.isArray(signal.fills)) signal.fills.push({ entry: leg.entry, exit: exitPrice, qty: leg.remaining });
     leg.remaining = 0;
   }
   signal.realizedProfit += realized;
@@ -4514,6 +4516,7 @@ function gridV2_buildSignal(idx, sourceCandles = candles, runtime = null, legacy
       tp: dir === "BUY" ? snapshot.price + spacing * 0.9 : snapshot.price - spacing * 0.9,
       riskPerUnit: Math.abs(snapshot.price - stopPrice),
       targets: [{ key: "tp3", label: "TP3", share: 1, rr: 1.4, hit: false, price: dir === "BUY" ? snapshot.price + spacing * 0.9 : snapshot.price - spacing * 0.9 }],
+      fills: [],
       realizedProfit: 0,
       totalProfit: 0,
       floatingLoss: 0,
@@ -4585,6 +4588,7 @@ function gridV2_buildSignal(idx, sourceCandles = candles, runtime = null, legacy
     tp: snapshot.price,
     riskPerUnit: Math.abs(snapshot.price - stopInfo.price),
     targets: [],
+    fills: [],
     realizedProfit: 0,
     totalProfit: 0,
     floatingLoss: 0,
@@ -29240,13 +29244,50 @@ function _btSnapshotStrategyState() {
   }));
 }
 
+/*
+ * Replay/backtest only ever mutates localStorage through this app's own
+ * signal/strategy persistence layer (signal log & history, auto-trade
+ * history/P&L, Grid Scalper stats/adaptive state, signal lifecycle state
+ * and the active-trade registry). Those are the only keys a replay needs to
+ * snapshot and roll back — never the whole origin-wide storage object,
+ * which also holds unrelated data such as auth.js's remembered-login
+ * credentials and other tabs' live state that a backtest must not touch.
+ */
+const BT_STORAGE_TRACKED_KEYS = Object.freeze([
+  LS_PREFIX + "signalLog",
+  LS_PREFIX + "signalHistory",
+  LS_PREFIX + "autoTradeHistory",
+  LS_PREFIX + "autoTradePL",
+  LS_PREFIX + "gsFlipStats",
+  LS_PREFIX + "gsAdaptiveState",
+  SIGNAL_LIFECYCLE_STATE_LS_KEY,
+  ACTIVE_TRADE_REGISTRY_LS_KEY
+]);
+/* Dynamic per-symbol / per-user-scope keys written by the same layer. */
+const BT_STORAGE_TRACKED_PREFIXES = Object.freeze([
+  LS_PREFIX + "gsLossAnalysis_",
+  LS_PREFIX + "confStats::",
+  ADAPTIVE_STATE_LS_KEY + "::"
+]);
+
+function _btIsTrackedStorageKey(k) {
+  if (BT_STORAGE_TRACKED_KEYS.indexOf(k) !== -1) return true;
+  for (let i = 0; i < BT_STORAGE_TRACKED_PREFIXES.length; i++) {
+    if (k.indexOf(BT_STORAGE_TRACKED_PREFIXES[i]) === 0) return true;
+  }
+  return false;
+}
+
 /**
- * Snapshot every localStorage key so a replay cannot leave simulated
- * trades behind. Strategy monitors persist signal history, lifecycle state,
- * the active-trade registry and Grid Scalper stats as they resolve trades;
+ * Snapshot only the localStorage keys the backtest/replay machinery itself
+ * writes to, so a replay cannot leave simulated trades behind. Strategy
+ * monitors persist signal history, lifecycle state, the active-trade
+ * registry and Grid Scalper stats as they resolve trades;
  * _btRestoreStrategyState() only restores the in-memory arrays, so without
  * this barrier a page reload after a backtest would load backtest trades as
  * the user's live history and corrupt every statistic derived from it.
+ * Scoping to these known keys (instead of the entire storage object) keeps
+ * unrelated origin-wide data — auth state, other tabs' live writes — intact.
  */
 function _btSnapshotLocalStorage() {
   const snap = new Map();
@@ -29254,15 +29295,11 @@ function _btSnapshotLocalStorage() {
     if (typeof localStorage === "undefined" || !localStorage) return snap;
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k != null) snap.set(k, localStorage.getItem(k));
+      if (k != null && _btIsTrackedStorageKey(k)) snap.set(k, localStorage.getItem(k));
     }
   } catch (_) { /* storage unavailable — nothing to protect */ }
   return snap;
 }
-
-/* User preference keys are never reverted: a setting changed while a replay
-   is running must survive it. Everything else is trading state. */
-const BT_STORAGE_KEEP = Object.freeze([LS_PREFIX + "settings", LS_PREFIX + "gsOppSettings"]);
 
 function _btRestoreLocalStorage(snap) {
   if (!(snap instanceof Map)) return 0;
@@ -29272,12 +29309,11 @@ function _btRestoreLocalStorage(snap) {
     const current = [];
     for (let i = 0; i < localStorage.length; i++) current.push(localStorage.key(i));
     for (const k of current) {
-      if (k == null || BT_STORAGE_KEEP.indexOf(k) !== -1) continue;
+      if (k == null || !_btIsTrackedStorageKey(k)) continue;
       if (!snap.has(k)) { localStorage.removeItem(k); reverted++; }
       else if (localStorage.getItem(k) !== snap.get(k)) { localStorage.setItem(k, snap.get(k)); reverted++; }
     }
     for (const [k, v] of snap) {
-      if (BT_STORAGE_KEEP.indexOf(k) !== -1) continue;
       if (localStorage.getItem(k) == null) { localStorage.setItem(k, v); reverted++; }
     }
   } catch (_) { /* best effort */ }
@@ -29552,7 +29588,7 @@ function computeBacktestMetrics(trades, cfg) {
   let grossProfit = 0, grossLoss = 0, totalCost = 0, grossPnlSum = 0;
   let bestTrade = 0, worstTrade = 0;
   let winStreak = 0, lossStreak = 0, maxWinStreak = 0, maxLossStreak = 0;
-  let sumR = 0, rCount = 0, sumWin = 0, sumLoss = 0;
+  let sumR = 0, rCount = 0, sumWin = 0, sumLoss = 0, netWinCount = 0, netLossCount = 0;
   const closed = [];
 
   for (const sig of trades) {
@@ -29567,8 +29603,26 @@ function computeBacktestMetrics(trades, cfg) {
     let pnl, units, grossPnl, cost = 0, effEntry = entry, effExit = exit;
     if (Number.isFinite(sig.closedProfit)) {
       grossPnl = sig.closedProfit;
-      pnl = grossPnl;
       units = 0; /* P&L is pre-computed; units don't apply */
+      if (costs.enabled && Array.isArray(sig.gridFills) && sig.gridFills.length && Number.isFinite(sig.gridLotSize)) {
+        /* Grid Scalper V2 realizes P&L leg-by-leg via partial exits (see
+           gridV2_realizeFraction()/gridV2_closeAll()); apply the cost model to
+           each leg's own entry/exit/volume instead of the frictionless total. */
+        let gridCost = 0;
+        for (const fill of sig.gridFills) {
+          const lots = contractSize > 0 ? (fill.qty * sig.gridLotSize) / contractSize : 0;
+          const c = applyBacktestCosts(fill.entry, fill.exit, sig.dir, lots, costs);
+          const sign = backtestDirSign(sig.dir);
+          const fillUnits = sig.gridLotSize * fill.qty;
+          const frictionless = sign * (fill.exit - fill.entry) * fillUnits;
+          const net = sign * (c.effExit - c.effEntry) * fillUnits - c.commission;
+          gridCost += frictionless - net;
+        }
+        cost = gridCost;
+        pnl = grossPnl - cost;
+      } else {
+        pnl = grossPnl;
+      }
     } else {
       units = cfg.sizingMode === "risk"
         ? (riskDist > 0 ? (balance * (+cfg.riskPercent || 0) / 100) / riskDist : 0)
@@ -29589,7 +29643,7 @@ function computeBacktestMetrics(trades, cfg) {
     totalCost += cost;
     grossPnlSum += grossPnl;
 
-    if (pnl > 0) { grossProfit += pnl; sumWin += pnl; } else if (pnl < 0) { grossLoss += -pnl; sumLoss += -pnl; }
+    if (pnl > 0) { grossProfit += pnl; sumWin += pnl; netWinCount++; } else if (pnl < 0) { grossLoss += -pnl; sumLoss += -pnl; netLossCount++; }
     if (pnl > bestTrade)  bestTrade = pnl;
     if (pnl < worstTrade) worstTrade = pnl;
 
@@ -29635,8 +29689,12 @@ function computeBacktestMetrics(trades, cfg) {
   }
   const decided   = wins + losses;
   const netProfit = balance - initial;
-  const avgWin  = wins   > 0 ? sumWin  / wins   : 0;
-  const avgLoss = losses > 0 ? sumLoss / losses : 0;
+  /* Denominators must match what sumWin/sumLoss actually grouped (net P&L
+     sign), not the original WIN/LOSS labels — costs can turn a labelled WIN
+     into a net loss, so using `wins`/`losses` here would misstate avg win,
+     avg loss and payoff ratio. */
+  const avgWin  = netWinCount  > 0 ? sumWin  / netWinCount  : 0;
+  const avgLoss = netLossCount > 0 ? sumLoss / netLossCount : 0;
 
   return {
     totalTrades: closed.length,
@@ -29721,6 +29779,8 @@ function _btHarvest(strategy, sink, candle) {
       exitPrice: s.exitPrice, closedPrice: s.closedPrice, trailingSL: s.trailingSL,
       partialTpHit: s.partialTpHit, _breakeven: s._breakeven,
       closedProfit: s.closedProfit || null,
+      gridLotSize: Number.isFinite(s.lotSize) ? s.lotSize : null,
+      gridFills: Array.isArray(s.fills) ? s.fills.slice() : null,
       epoch: s.epoch || null,
       exitEpoch: candle ? candle.epoch : null,
       ambiguous: s._ambiguous === true,
@@ -30034,6 +30094,8 @@ async function _btReplayStrategy(strategy, data, fromEpoch, onProgress, opposite
           exitPrice: s.exitPrice, closedPrice: s.closedPrice, trailingSL: s.trailingSL,
           partialTpHit: s.partialTpHit, _breakeven: s._breakeven,
           closedProfit: s.closedProfit || null,
+          gridLotSize: Number.isFinite(s.lotSize) ? s.lotSize : null,
+          gridFills: Array.isArray(s.fills) ? s.fills.slice() : null,
           epoch: s.epoch || null,
           exitEpoch: data.length > 0 ? data[data.length - 1].epoch : null
         });
@@ -30189,10 +30251,25 @@ function _btAggregateStrategyResults(rows, initialBalance, cfg) {
            the portfolio row stays net of spread/slippage. */
         const eIn  = Number.isFinite(t.effEntry) ? t.effEntry : t.entry;
         const eOut = Number.isFinite(t.effExit)  ? t.effExit  : t.exit;
-        pnl = dir * (eOut - eIn) * riskUnits;
+        const grossAtRiskUnits = dir * (t.exit - t.entry) * riskUnits;
+        /* effEntry/effExit only carry spread/slippage; commission is a
+           separate per-lot charge (see computeBacktestMetrics()) that must
+           be recomputed at the recalculated portfolio lot size, not reused
+           from the original per-symbol sizing. */
+        let commission = 0;
+        const symCosts = normalizeBacktestCosts(cfg.costs === undefined ? {} : cfg.costs, t.symbol);
+        if (symCosts.enabled) {
+          const symContractSize = backtestContractSize(t.symbol);
+          const lots = symContractSize > 0 ? riskUnits / symContractSize : 0;
+          commission = (symCosts.commissionPerLot || 0) * lots;
+        }
+        pnl = dir * (eOut - eIn) * riskUnits - commission;
+        /* Keep the trade's recorded cost consistent with the profit actually
+           deducted above, so the Costs column matches this recalculated P&L. */
+        t.cost = grossAtRiskUnits - pnl;
       }
     }
-    
+
     balance += pnl;
     if (pnl > 0) grossProfit += pnl; else if (pnl < 0) grossLoss += -pnl;
     if (pnl > bestTrade)  bestTrade = pnl;
@@ -30233,6 +30310,51 @@ function _btAggregateStrategyResults(rows, initialBalance, cfg) {
     bestTrade, worstTrade, maxWinStreak, maxLossStreak,
     trades: all,
     equityCurve
+  };
+}
+
+/** Average R-multiple across a set of already-realized trades, or null if none have one. */
+function _btAverageRMultiple(trades) {
+  let sum = 0, count = 0;
+  for (const t of trades) {
+    if (Number.isFinite(t.rMultiple)) { sum += t.rMultiple; count++; }
+  }
+  return count > 0 ? sum / count : null;
+}
+
+/**
+ * Out-of-sample split for a *portfolio* (multi-symbol) row. Unlike
+ * computeBacktestOosSplit(), the input `rows` are already-realized,
+ * symbol-aware trades (each with its own computed `exit`/`pnl`/`cost` from
+ * computeBacktestMetrics()) — feeding them back through computeBacktestMetrics
+ * would re-derive their outcome from TP/SL via backtestExitPrice() and lose
+ * each trade's actual contract size/cost. Instead, split each symbol's
+ * trades by `splitEpoch` and re-aggregate with _btAggregateStrategyResults()
+ * so symbol-specific sizing/costs are preserved and no exit is reinterpreted.
+ */
+function _btAggregatePortfolioOosSplit(rows, cfg, splitEpoch) {
+  const key = t => Number.isFinite(t.epoch) ? t.epoch : t.exitEpoch;
+  const inRows  = rows.map(r => ({ symbol: r.symbol, trades: (r.trades || []).filter(t => !(key(t) >= splitEpoch)) }));
+  const outRows = rows.map(r => ({ symbol: r.symbol, trades: (r.trades || []).filter(t => key(t) >= splitEpoch) }));
+  const is  = _btAggregateStrategyResults(inRows, +cfg.initialBalance, cfg);
+  const oos = _btAggregateStrategyResults(outRows, +cfg.initialBalance, cfg);
+  is.expectancyR  = _btAverageRMultiple(is.trades);
+  oos.expectancyR = _btAverageRMultiple(oos.trades);
+  let verdict, reason;
+  if (oos.totalTrades < BT_OOS_MIN_TRADES) {
+    verdict = "insufficient"; reason = `Only ${oos.totalTrades} out-of-sample trade(s) — need ≥${BT_OOS_MIN_TRADES} to judge robustness.`;
+  } else if (is.expectancy > 0 && oos.expectancy > 0 && oos.profitFactor >= 1) {
+    verdict = "robust"; reason = "Positive expectancy after costs both in-sample and out-of-sample.";
+  } else if (is.expectancy > 0 && oos.expectancy <= 0) {
+    verdict = "overfit"; reason = "Profitable in-sample but loses out-of-sample — likely curve-fit to the training window.";
+  } else {
+    verdict = "unprofitable"; reason = "Negative expectancy after costs in the training window.";
+  }
+  return {
+    splitEpoch,
+    inSample:  { totalTrades: is.totalTrades, netProfit: is.netProfit, profitPct: is.profitPct, profitFactor: is.profitFactor, winRate: is.winRate, expectancy: is.expectancy, expectancyR: is.expectancyR, maxDrawdownPct: is.maxDrawdownPct },
+    outSample: { totalTrades: oos.totalTrades, netProfit: oos.netProfit, profitPct: oos.profitPct, profitFactor: oos.profitFactor, winRate: oos.winRate, expectancy: oos.expectancy, expectancyR: oos.expectancyR, maxDrawdownPct: oos.maxDrawdownPct },
+    verdict, reason
   };
 }
 
@@ -30490,13 +30612,7 @@ async function runStrategyBacktest(cfg) {
              recommendation gate (which only ranks aggregate rows when several
              symbols were tested) could never approve anything. */
           if (oosSplitEpoch != null) {
-            const merged = [];
-            for (const r of rows) for (const t of (r.trades || [])) merged.push(Object.assign({ symbol: r.symbol }, t));
-            merged.sort((a, b) => (a.exitEpoch || a.epoch || 0) - (b.exitEpoch || b.epoch || 0));
-            aggRow.oos = computeBacktestOosSplit(merged, {
-              initialBalance: +cfg.initialBalance || 0, sizingMode, lotSize: +cfg.lotSize || 0,
-              riskPercent: +cfg.riskPercent || 0, costs: costsCfg
-            }, oosSplitEpoch);
+            aggRow.oos = _btAggregatePortfolioOosSplit(rows, cfg, oosSplitEpoch);
           }
           results.push(aggRow);
         }

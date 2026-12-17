@@ -106,6 +106,19 @@ mt5ApplyOrderStatusUpdate($state, $state['orders']['mt5_1'],
     upd('FILLED', ['closePrice' => 1019.8, 'profit' => 1.98, 'closedAt' => 130]), 140, $reason);
 check('duplicate close report does not add a second ORDER_CLOSED', count(eventsOf($state, 'ORDER_CLOSED')) === 1);
 
+/* ---- 4b. lost-fill-callback: first callback is already a closed outcome */
+$state2 = freshState();
+$t = mt5ApplyOrderStatusUpdate($state2, $state2['orders']['mt5_1'],
+    upd('FILLED', ['brokerTicket' => '9002', 'message' => 'Position closed (TP)', 'closePrice' => 1019.8,
+        'profit' => '1.98', 'swap' => 0, 'commission' => -0.1, 'closedAt' => 130, 'closeReason' => 'TP']),
+    135, $reason);
+check('missed-fill close transition is reported', $t !== null && ($t['closed'] ?? false) === true);
+check('missed-fill close records ORDER_EXECUTED for the status transition',
+    count(eventsOf($state2, 'ORDER_EXECUTED')) === 1);
+check('missed-fill close also records ORDER_CLOSED so the outcome is never lost',
+    count(eventsOf($state2, 'ORDER_CLOSED')) === 1
+    && (eventsOf($state2, 'ORDER_CLOSED')[0]['outcome']['profit'] ?? null) === 1.98);
+
 /* ---- 5. outcome fields are sanitised ----------------------------------- */
 $f = mt5ExtractOutcomeFields(['profit' => 'abc', 'closePrice' => '12.5', 'closeReason' => "TP<script>", 'partial' => 'no']);
 check('non-numeric outcome values are dropped', !isset($f['profit']) && $f['closePrice'] === 12.5);
