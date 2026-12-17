@@ -9653,7 +9653,8 @@ function _resolveOppositeExecutionOnCandle(ex, c) {
   const tpHit = ex.dir === "BULL" ? c.high >= ex.tp : c.low <= ex.tp;
   if (!slHit && !tpHit) return false;
   /* Same tie-break as the backtest mirror (_btMirrorBothHit). */
-  ex.result = slHit && tpHit ? (ex.rewardDist <= ex.riskDist ? "WIN" : "LOSS") : (tpHit ? "WIN" : "LOSS");
+  if (slHit && tpHit) ex._ambiguous = true;
+  ex.result = slHit && tpHit ? resolveAmbiguousBothHit(ex.riskDist, ex.rewardDist) : (tpHit ? "WIN" : "LOSS");
   ex.exitPrice = ex.result === "WIN" ? ex.tp : ex.sl;
   ex.exitEpoch = Number(c.epoch);
   return true;
@@ -11981,26 +11982,65 @@ function checkScalpSLTP(s, candle) {
   return { slHit: candle.high >= s.sl, tpHit: candle.low <= s.tp };
 }
 
+/* ---------------------------------------------------------------------------
+ *  Same-candle SL/TP ambiguity
+ *
+ *  OHLC data cannot tell whether a candle that spans BOTH the stop and the
+ *  target touched the stop or the target first. Every resolver below marks
+ *  the signal `_ambiguous = true` so stats/backtests can report how many
+ *  outcomes rest on an assumption, and consults one shared tie rule:
+ *
+ *    "conservative" (default) — assume the STOP was hit first (worst case).
+ *                                Backtest results are then a lower bound.
+ *    "optimistic"             — legacy behaviour: the level closer to entry
+ *                                is assumed first; exact 1:1 ties count WIN.
+ *
+ *  The rule is shared by live grading and the backtest engine so both grade
+ *  identical candles identically.
+ * ------------------------------------------------------------------------- */
+const SL_TP_TIE_RULES = Object.freeze(["conservative", "optimistic"]);
+let slTpTieRule = "conservative";
+
+function getSlTpTieRule() {
+  return slTpTieRule === "optimistic" ? "optimistic" : "conservative";
+}
+
+function setSlTpTieRule(rule) {
+  slTpTieRule = SL_TP_TIE_RULES.indexOf(rule) !== -1 ? rule : "conservative";
+  return slTpTieRule;
+}
+
 /**
- * When both SL and TP are breached in the same candle, resolve the outcome
- * by comparing distances from entry.  The closer level is assumed to have
- * been reached first.  On equal distance (1:1 R:R) the trade is marked WIN
- * since the TP was reachable at the same range as the SL.
+ * Resolve an ambiguous both-hit candle from the risk/reward distances.
+ * Falls back to the legacy closer-level rule when the shared setting is not
+ * loaded (isolated function harnesses).
+ */
+function resolveAmbiguousBothHit(riskDist, rewardDist) {
+  const rule = typeof getSlTpTieRule === "function" ? getSlTpTieRule() : "optimistic";
+  if (rule === "conservative") return "LOSS";
+  return rewardDist <= riskDist ? "WIN" : "LOSS";
+}
+
+/**
+ * When both SL and TP are breached in the same candle the outcome is
+ * ambiguous. The signal is flagged and resolved with the shared tie rule
+ * (see resolveAmbiguousBothHit).
  */
 function resolveScalpBothHit(s) {
+  if (s && typeof s === "object") s._ambiguous = true;
   const slDist = Math.abs(s.entry - s.sl);
   const tpDist = Math.abs(s.tp - s.entry);
-  return tpDist <= slDist ? "WIN" : "LOSS";
+  return resolveAmbiguousBothHit(slDist, tpDist);
 }
 
 /**
  * Generic "both SL and TP hit in same candle" resolver for all strategies.
  * When `partialTpHit` is set the 1:1 alert has already fired and partial profit
  * has been noted — the trade is always a WIN in that case since reaching the TP
- * is considered the primary outcome.  Otherwise falls back to distance comparison:
- * the level closer to entry is assumed to have been hit first.
+ * is considered the primary outcome.  Otherwise defers to the shared tie rule.
  */
 function resolveBothHit(s) {
+  if (s && typeof s === "object") s._ambiguous = true;
   if (s.partialTpHit === true) return "WIN";
   return resolveScalpBothHit(s);
 }
@@ -12008,15 +12048,16 @@ function resolveBothHit(s) {
 /**
  * [FIX] Resolve both SL and TP hit - improved version.
  * Takes candle data to make better distance comparisons.
+ * Under the conservative tie rule the stop is assumed first regardless of
+ * the candle's extremes (partial TP already banked still counts as WIN).
  */
 function resolveBothHitFixed(s, candle) {
+  if (s && typeof s === "object") s._ambiguous = true;
   /* If partial TP was already hit, full TP should be treated as WIN */
   if (s.partialTpHit === true) return "WIN";
-  
-  /* Compare distances from entry to determine which was hit first */
-  const slDist = Math.abs(s.entry - s.sl);
-  const tpDist = Math.abs(s.tp - s.entry);
-  
+  const rule = typeof getSlTpTieRule === "function" ? getSlTpTieRule() : "optimistic";
+  if (rule === "conservative") return "LOSS";
+
   /* For BULL: use candle.low for SL and candle.high for TP */
   if (s.dir === "BULL") {
     const distToSL = Math.abs(s.entry - candle.low);
@@ -19648,6 +19689,7 @@ function monitorTradeOutcome(candle) {
     const tpHit = !pureTrailingEnabled && trade.tp != null && candle.high >= trade.tp;
     if (slHit && tpHit) {
       /* Both levels hit in same candle — closer level was hit first */
+      pending._ambiguous = true;
       pending.result = effectiveSL > trade.entry ? "WIN" : resolveBothHit({ entry: trade.entry, sl: effectiveSL, tp: trade.tp, partialTpHit: partialTpHit === true });
       pending.exitPrice = pending.result === "WIN" ? trade.tp : effectiveSL;
       if (pending.result === "WIN") {
@@ -19659,7 +19701,7 @@ function monitorTradeOutcome(candle) {
         signalLosses++;
       }
       resolved = true;
-      addLog(`Signal ${pending.result} — both levels hit (${pending.result === "WIN" ? "TP/breakeven" : "SL"} closer)`);
+      addLog(`Signal ${pending.result} — both levels hit in one candle (ambiguous) — assumed ${pending.result === "WIN" ? "TP/breakeven" : "SL"} first`);
       logTradeLevelHit(pending.result === "WIN" ? "TP" : "SL", pending, pending.exitPrice, currentIdx);
     } else if (slHit) {
       /* SL hit: only count as WIN if stop locked in genuine profit (strictly above entry). */
@@ -19696,6 +19738,7 @@ function monitorTradeOutcome(candle) {
     const slHit = atBreakeven ? candle.close >= effectiveSL : candle.high >= effectiveSL;
     const tpHit = !pureTrailingEnabled && trade.tp != null && candle.low <= trade.tp;
     if (slHit && tpHit) {
+      pending._ambiguous = true;
       pending.result = effectiveSL < trade.entry ? "WIN" : resolveBothHit({ entry: trade.entry, sl: effectiveSL, tp: trade.tp, partialTpHit: partialTpHit === true });
       pending.exitPrice = pending.result === "WIN" ? trade.tp : effectiveSL;
       if (pending.result === "WIN") {
@@ -19707,7 +19750,7 @@ function monitorTradeOutcome(candle) {
         signalLosses++;
       }
       resolved = true;
-      addLog(`Signal ${pending.result} — both levels hit (${pending.result === "WIN" ? "TP/breakeven" : "SL"} closer)`);
+      addLog(`Signal ${pending.result} — both levels hit in one candle (ambiguous) — assumed ${pending.result === "WIN" ? "TP/breakeven" : "SL"} first`);
       logTradeLevelHit(pending.result === "WIN" ? "TP" : "SL", pending, pending.exitPrice, currentIdx);
     } else if (slHit) {
       if (effectiveSL < trade.entry) {
@@ -22273,6 +22316,7 @@ function saveSettings() {
       lockRR,
       lockRangeMin,
       lockIndicatorFilters,
+      slTpTieRule,
       liveScalpEnabled,
       liveScalpMinConf,
       liquiditySweepEnabled,
@@ -22663,6 +22707,7 @@ function restoreSettings() {
     if (s.lockRR != null) lockRR = s.lockRR;
     if (s.lockRangeMin != null) lockRangeMin = s.lockRangeMin;
     if (s.lockIndicatorFilters != null) lockIndicatorFilters = s.lockIndicatorFilters;
+    if (s.slTpTieRule != null) setSlTpTieRule(s.slTpTieRule);
     if (UI.lockTimeframeToggle) UI.lockTimeframeToggle.checked = lockTimeframe;
     if (UI.lockRRToggle) UI.lockRRToggle.checked = lockRR;
     if (UI.lockRangeMinToggle) UI.lockRangeMinToggle.checked = lockRangeMin;
@@ -27202,14 +27247,14 @@ function monitorLiquiditySweepOutcomes(candle) {
       /* Track 1R profit level and fire exit alert if price reverses to entry */
       if (_checkProfitExitAlert(s, candle, "Liquidity Sweep")) changed = true;
       const lsSlHit = candle.low <= s.sl, lsTpHit = candle.high >= s.tp;
-      if (lsSlHit && lsTpHit) { s.result = resolveBothHit(s); addLog(`🌊 Liquidity Sweep ${s.result} — both levels hit, ${s.result === "WIN" ? "TP" : "SL"} closer`); changed = true; }
+      if (lsSlHit && lsTpHit) { s.result = resolveBothHit(s); addLog(`🌊 Liquidity Sweep ${s.result} — both levels hit in one candle (ambiguous) — assumed ${s.result === "WIN" ? "TP" : "SL"} first`); changed = true; }
       else if (lsSlHit) { s.result = "LOSS"; addLog(`🌊 Liquidity Sweep LOSS — hit SL @ ${fmt(s.sl, 4)}`); changed = true; }
       else if (lsTpHit) { s.result = "WIN"; addLog(`🌊 Liquidity Sweep WIN — hit TP @ ${fmt(s.tp, 4)}`); changed = true; }
     } else {
       /* Track 1R profit level and fire exit alert if price reverses to entry */
       if (_checkProfitExitAlert(s, candle, "Liquidity Sweep")) changed = true;
       const lsSlHit = candle.high >= s.sl, lsTpHit = candle.low <= s.tp;
-      if (lsSlHit && lsTpHit) { s.result = resolveBothHit(s); addLog(`🌊 Liquidity Sweep ${s.result} — both levels hit, ${s.result === "WIN" ? "TP" : "SL"} closer`); changed = true; }
+      if (lsSlHit && lsTpHit) { s.result = resolveBothHit(s); addLog(`🌊 Liquidity Sweep ${s.result} — both levels hit in one candle (ambiguous) — assumed ${s.result === "WIN" ? "TP" : "SL"} first`); changed = true; }
       else if (lsSlHit) { s.result = "LOSS"; addLog(`🌊 Liquidity Sweep LOSS — hit SL @ ${fmt(s.sl, 4)}`); changed = true; }
       else if (lsTpHit) { s.result = "WIN"; addLog(`🌊 Liquidity Sweep WIN — hit TP @ ${fmt(s.tp, 4)}`); changed = true; }
     }
@@ -27430,14 +27475,14 @@ function monitorStopLossHuntOutcomes(candle) {
       /* Track 1R profit level and fire exit alert if price reverses to entry */
       if (_checkProfitExitAlert(s, candle, "Stop Loss Hunt")) changed = true;
       const slhSlHit = candle.low <= s.sl, slhTpHit = candle.high >= s.tp;
-      if (slhSlHit && slhTpHit) { s.result = resolveBothHit(s); addLog(`🎯 Stop Loss Hunt ${s.result} — both levels hit, ${s.result === "WIN" ? "TP" : "SL"} closer`); changed = true; }
+      if (slhSlHit && slhTpHit) { s.result = resolveBothHit(s); addLog(`🎯 Stop Loss Hunt ${s.result} — both levels hit in one candle (ambiguous) — assumed ${s.result === "WIN" ? "TP" : "SL"} first`); changed = true; }
       else if (slhSlHit) { s.result = "LOSS"; addLog(`🎯 Stop Loss Hunt LOSS — hit SL @ ${fmt(s.sl, 4)}`); changed = true; }
       else if (slhTpHit) { s.result = "WIN"; addLog(`🎯 Stop Loss Hunt WIN — hit TP @ ${fmt(s.tp, 4)}`); changed = true; }
     } else {
       /* Track 1R profit level and fire exit alert if price reverses to entry */
       if (_checkProfitExitAlert(s, candle, "Stop Loss Hunt")) changed = true;
       const slhSlHit = candle.high >= s.sl, slhTpHit = candle.low <= s.tp;
-      if (slhSlHit && slhTpHit) { s.result = resolveBothHit(s); addLog(`🎯 Stop Loss Hunt ${s.result} — both levels hit, ${s.result === "WIN" ? "TP" : "SL"} closer`); changed = true; }
+      if (slhSlHit && slhTpHit) { s.result = resolveBothHit(s); addLog(`🎯 Stop Loss Hunt ${s.result} — both levels hit in one candle (ambiguous) — assumed ${s.result === "WIN" ? "TP" : "SL"} first`); changed = true; }
       else if (slhSlHit) { s.result = "LOSS"; addLog(`🎯 Stop Loss Hunt LOSS — hit SL @ ${fmt(s.sl, 4)}`); changed = true; }
       else if (slhTpHit) { s.result = "WIN"; addLog(`🎯 Stop Loss Hunt WIN — hit TP @ ${fmt(s.tp, 4)}`); changed = true; }
     }
@@ -27656,7 +27701,7 @@ function monitorFailedPinBarOutcomes(candle) {
       /* Track 1R profit level and fire exit alert if price reverses to entry */
       if (_checkProfitExitAlert(s, candle, "Failed Pin Bar")) changed = true;
       const fpbSlHit = candle.low <= s.sl, fpbTpHit = candle.high >= s.tp;
-      if (fpbSlHit && fpbTpHit) { s.result = resolveBothHit(s); addLog(`${em} Failed Pin Bar ${s.result} — both levels hit, ${s.result === "WIN" ? "TP" : "SL"} closer`); changed = true; }
+      if (fpbSlHit && fpbTpHit) { s.result = resolveBothHit(s); addLog(`${em} Failed Pin Bar ${s.result} — both levels hit in one candle (ambiguous) — assumed ${s.result === "WIN" ? "TP" : "SL"} first`); changed = true; }
       else if (fpbSlHit) { s.result = "LOSS"; addLog(`${em} Failed Pin Bar LOSS — hit SL @ ${fmt(s.sl, 4)}`); changed = true; }
       else if (fpbTpHit) { s.result = "WIN"; addLog(`${em} Failed Pin Bar WIN — hit TP @ ${fmt(s.tp, 4)}`); changed = true; }
     } else {
@@ -27664,7 +27709,7 @@ function monitorFailedPinBarOutcomes(candle) {
       /* Track 1R profit level and fire exit alert if price reverses to entry */
       if (_checkProfitExitAlert(s, candle, "Failed Pin Bar")) changed = true;
       const fpbSlHit = candle.high >= s.sl, fpbTpHit = candle.low <= s.tp;
-      if (fpbSlHit && fpbTpHit) { s.result = resolveBothHit(s); addLog(`${em} Failed Pin Bar ${s.result} — both levels hit, ${s.result === "WIN" ? "TP" : "SL"} closer`); changed = true; }
+      if (fpbSlHit && fpbTpHit) { s.result = resolveBothHit(s); addLog(`${em} Failed Pin Bar ${s.result} — both levels hit in one candle (ambiguous) — assumed ${s.result === "WIN" ? "TP" : "SL"} first`); changed = true; }
       else if (fpbSlHit) { s.result = "LOSS"; addLog(`${em} Failed Pin Bar LOSS — hit SL @ ${fmt(s.sl, 4)}`); changed = true; }
       else if (fpbTpHit) { s.result = "WIN"; addLog(`${em} Failed Pin Bar WIN — hit TP @ ${fmt(s.tp, 4)}`); changed = true; }
     }
@@ -27944,14 +27989,14 @@ function monitorFibScalpOutcomes(candle) {
       /* Track 1R profit level and fire exit alert if price reverses to entry */
       if (_checkProfitExitAlert(s, candle, "Fib Golden Zone")) changed = true;
       const fibSlHit = candle.low <= s.sl, fibTpHit = candle.high >= s.tp;
-      if (fibSlHit && fibTpHit) { s.result = resolveBothHit(s); addLog(`📐 Fib Golden Zone ${s.result} — both levels hit, ${s.result === "WIN" ? "TP" : "SL"} closer`); changed = true; }
+      if (fibSlHit && fibTpHit) { s.result = resolveBothHit(s); addLog(`📐 Fib Golden Zone ${s.result} — both levels hit in one candle (ambiguous) — assumed ${s.result === "WIN" ? "TP" : "SL"} first`); changed = true; }
       else if (fibSlHit) { s.result = "LOSS"; addLog(`📐 Fib Golden Zone LOSS — hit SL @ ${fmt(s.sl, 4)}`); changed = true; }
       else if (fibTpHit) { s.result = "WIN"; addLog(`📐 Fib Golden Zone WIN — hit TP @ ${fmt(s.tp, 4)}`); changed = true; }
     } else {
       /* Track 1R profit level and fire exit alert if price reverses to entry */
       if (_checkProfitExitAlert(s, candle, "Fib Golden Zone")) changed = true;
       const fibSlHit = candle.high >= s.sl, fibTpHit = candle.low <= s.tp;
-      if (fibSlHit && fibTpHit) { s.result = resolveBothHit(s); addLog(`📐 Fib Golden Zone ${s.result} — both levels hit, ${s.result === "WIN" ? "TP" : "SL"} closer`); changed = true; }
+      if (fibSlHit && fibTpHit) { s.result = resolveBothHit(s); addLog(`📐 Fib Golden Zone ${s.result} — both levels hit in one candle (ambiguous) — assumed ${s.result === "WIN" ? "TP" : "SL"} first`); changed = true; }
       else if (fibSlHit) { s.result = "LOSS"; addLog(`📐 Fib Golden Zone LOSS — hit SL @ ${fmt(s.sl, 4)}`); changed = true; }
       else if (fibTpHit) { s.result = "WIN"; addLog(`📐 Fib Golden Zone WIN — hit TP @ ${fmt(s.tp, 4)}`); changed = true; }
     }
@@ -28206,14 +28251,14 @@ function monitorTiktokOutcomes(candle) {
       if (_checkProfitExitAlert(s, candle, "TikTok Fib")) changed = true;
       const slHit = candle.low  <= s.sl;
       const tpHit = candle.high >= s.tp;
-      if (slHit && tpHit) { s.result = resolveBothHit(s); addLog(`📈 TikTok Fib ${s.result} — both levels hit, ${s.result === "WIN" ? "TP" : "SL"} closer`); changed = true; }
+      if (slHit && tpHit) { s.result = resolveBothHit(s); addLog(`📈 TikTok Fib ${s.result} — both levels hit in one candle (ambiguous) — assumed ${s.result === "WIN" ? "TP" : "SL"} first`); changed = true; }
       else if (slHit) { s.result = "LOSS"; addLog(`📈 TikTok Fib LOSS — hit SL @ ${fmt(s.sl, 4)}`); changed = true; }
       else if (tpHit) { s.result = "WIN";  addLog(`📈 TikTok Fib WIN — hit TP @ ${fmt(s.tp, 4)}`); changed = true; }
     } else {
       if (_checkProfitExitAlert(s, candle, "TikTok Fib")) changed = true;
       const slHit = candle.high >= s.sl;
       const tpHit = candle.low  <= s.tp;
-      if (slHit && tpHit) { s.result = resolveBothHit(s); addLog(`📈 TikTok Fib ${s.result} — both levels hit, ${s.result === "WIN" ? "TP" : "SL"} closer`); changed = true; }
+      if (slHit && tpHit) { s.result = resolveBothHit(s); addLog(`📈 TikTok Fib ${s.result} — both levels hit in one candle (ambiguous) — assumed ${s.result === "WIN" ? "TP" : "SL"} first`); changed = true; }
       else if (slHit) { s.result = "LOSS"; addLog(`📈 TikTok Fib LOSS — hit SL @ ${fmt(s.sl, 4)}`); changed = true; }
       else if (tpHit) { s.result = "WIN";  addLog(`📈 TikTok Fib WIN — hit TP @ ${fmt(s.tp, 4)}`); changed = true; }
     }
@@ -29195,6 +29240,50 @@ function _btSnapshotStrategyState() {
   }));
 }
 
+/**
+ * Snapshot every localStorage key so a replay cannot leave simulated
+ * trades behind. Strategy monitors persist signal history, lifecycle state,
+ * the active-trade registry and Grid Scalper stats as they resolve trades;
+ * _btRestoreStrategyState() only restores the in-memory arrays, so without
+ * this barrier a page reload after a backtest would load backtest trades as
+ * the user's live history and corrupt every statistic derived from it.
+ */
+function _btSnapshotLocalStorage() {
+  const snap = new Map();
+  try {
+    if (typeof localStorage === "undefined" || !localStorage) return snap;
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k != null) snap.set(k, localStorage.getItem(k));
+    }
+  } catch (_) { /* storage unavailable — nothing to protect */ }
+  return snap;
+}
+
+/* User preference keys are never reverted: a setting changed while a replay
+   is running must survive it. Everything else is trading state. */
+const BT_STORAGE_KEEP = Object.freeze([LS_PREFIX + "settings", LS_PREFIX + "gsOppSettings"]);
+
+function _btRestoreLocalStorage(snap) {
+  if (!(snap instanceof Map)) return 0;
+  let reverted = 0;
+  try {
+    if (typeof localStorage === "undefined" || !localStorage) return 0;
+    const current = [];
+    for (let i = 0; i < localStorage.length; i++) current.push(localStorage.key(i));
+    for (const k of current) {
+      if (k == null || BT_STORAGE_KEEP.indexOf(k) !== -1) continue;
+      if (!snap.has(k)) { localStorage.removeItem(k); reverted++; }
+      else if (localStorage.getItem(k) !== snap.get(k)) { localStorage.setItem(k, snap.get(k)); reverted++; }
+    }
+    for (const [k, v] of snap) {
+      if (BT_STORAGE_KEEP.indexOf(k) !== -1) continue;
+      if (localStorage.getItem(k) == null) { localStorage.setItem(k, v); reverted++; }
+    }
+  } catch (_) { /* best effort */ }
+  return reverted;
+}
+
 /** Put the user's live strategy state back exactly as it was. */
 function _btRestoreStrategyState(snapshot) {
   if (!Array.isArray(snapshot)) return;
@@ -29205,6 +29294,17 @@ function _btRestoreStrategyState(snapshot) {
     s.setHistory(item.history);
     s.setCooldown(item.cooldown);
   }
+}
+
+/** Redraw the live signal UI from (restored) live state after a replay. */
+function _btRefreshLiveUI() {
+  if (typeof document === "undefined" || !document) return;
+  const safe = fn => { try { fn(); } catch (_) { /* a renderer unavailable in this context */ } };
+  safe(() => typeof updateSignalBanners === "function" && updateSignalBanners());
+  safe(() => typeof updateStatsUI === "function" && updateStatsUI());
+  safe(() => typeof renderStrategyAlerts === "function" && renderStrategyAlerts());
+  safe(() => typeof renderScalpAlerts === "function" && renderScalpAlerts());
+  safe(() => typeof renderGridScalperMAOppositeStats === "function" && renderGridScalperMAOppositeStats());
 }
 
 /* ---------------------------------------------------------------------------
@@ -29369,16 +29469,90 @@ function backtestExitPrice(sig) {
  * Walk the harvested trades in chronological order and build the full metric
  * set plus the internal equity curve used by future chart support.
  */
+/* ---------------------------------------------------------------------------
+ *  Execution-cost model
+ *
+ *  Costs are expressed as a percentage of price so they scale with each
+ *  instrument's nominal level (a Step Index at ~10,000 and a Volatility 10
+ *  at ~6,000 cannot share a fixed-point figure). The defaults are
+ *  deliberately conservative *approximations* of Deriv MT5 conditions and are
+ *  labelled as such in the UI; users should replace them with their broker's
+ *  live spread (Market Watch → Specification) for accuracy.
+ *
+ *   spreadPct      — full bid/ask spread as % of price, paid once per trade
+ *   slippagePct    — adverse fill slippage as % of price, paid on entry AND exit
+ *   commissionPerLot — account-currency commission per lot, round turn
+ * ------------------------------------------------------------------------- */
+const BACKTEST_DEFAULT_COSTS = Object.freeze({
+  volatility: { spreadPct: 0.010, slippagePct: 0.002, commissionPerLot: 0 },
+  step:       { spreadPct: 0.004, slippagePct: 0.001, commissionPerLot: 0 },
+  jump:       { spreadPct: 0.015, slippagePct: 0.003, commissionPerLot: 0 },
+  boom:       { spreadPct: 0.020, slippagePct: 0.005, commissionPerLot: 0 },
+  crash:      { spreadPct: 0.020, slippagePct: 0.005, commissionPerLot: 0 },
+  forex:      { spreadPct: 0.015, slippagePct: 0.003, commissionPerLot: 0 },
+  commodity:  { spreadPct: 0.020, slippagePct: 0.003, commissionPerLot: 0 },
+  default:    { spreadPct: 0.010, slippagePct: 0.002, commissionPerLot: 0 }
+});
+
+/** Conservative default execution costs for a symbol's market family. */
+function getDefaultBacktestCosts(symbol) {
+  const type = typeof getMarketType === "function" ? getMarketType(symbol) : "default";
+  const base = BACKTEST_DEFAULT_COSTS[type] || BACKTEST_DEFAULT_COSTS.default;
+  return Object.assign({}, base);
+}
+
+/**
+ * Normalise a user-supplied cost object. Missing fields fall back to the
+ * symbol defaults; `null`/`false` disables costs entirely (frictionless run).
+ */
+function normalizeBacktestCosts(costs, symbol) {
+  if (costs === null || costs === false) return { spreadPct: 0, slippagePct: 0, commissionPerLot: 0, enabled: false };
+  const d = getDefaultBacktestCosts(symbol);
+  const pick = (k) => {
+    const v = costs && costs[k] != null ? +costs[k] : d[k];
+    return Number.isFinite(v) && v >= 0 ? v : 0;
+  };
+  return { spreadPct: pick("spreadPct"), slippagePct: pick("slippagePct"), commissionPerLot: pick("commissionPerLot"), enabled: true };
+}
+
+/**
+ * Apply the cost model to one trade. Entry is worsened by half the spread
+ * plus slippage; exit is worsened by the other half plus slippage, so the
+ * full spread is paid exactly once and slippage twice. Returns the
+ * effective fill prices plus the commission owed for `lots`.
+ */
+function applyBacktestCosts(entry, exit, dir, lots, costs) {
+  const sign = backtestDirSign(dir);
+  const halfSpreadFrac = (costs.spreadPct || 0) / 200;
+  const slipFrac = (costs.slippagePct || 0) / 100;
+  const effEntry = entry * (1 + sign * (halfSpreadFrac + slipFrac));
+  const effExit  = exit  * (1 - sign * (halfSpreadFrac + slipFrac));
+  const commission = (costs.commissionPerLot || 0) * Math.max(0, lots || 0);
+  return { effEntry, effExit, commission };
+}
+
+/**
+ * Walk the harvested trades in chronological order and build the full metric
+ * set: balance-compounded P&L, win rate, profit factor, drawdown, expectancy,
+ * streaks and an equity curve. Execution costs (spread/slippage/commission)
+ * are deducted per trade when `cfg.costs` is provided; `grossPnl` and `cost`
+ * are kept per trade so the frictionless figure can still be inspected.
+ *
+ * Trades flagged `ambiguous` (SL and TP in the same candle) are counted so
+ * the report can state how much of the result rests on the tie rule.
+ */
 function computeBacktestMetrics(trades, cfg) {
   const initial = Math.max(1, +cfg.initialBalance || 0);
   const contractSize = backtestContractSize(cfg.symbol);
+  const costs = cfg.costs === undefined ? { spreadPct: 0, slippagePct: 0, commissionPerLot: 0, enabled: false } : normalizeBacktestCosts(cfg.costs, cfg.symbol);
   const equityCurve = [{ idx: 0, epoch: cfg.startSec, balance: initial, equity: initial, pnl: 0 }];
 
   let balance = initial, peak = initial, maxDD = 0, maxDDPct = 0;
-  let wins = 0, losses = 0, breakevens = 0, expired = 0;
-  let grossProfit = 0, grossLoss = 0;
+  let wins = 0, losses = 0, breakevens = 0, expired = 0, ambiguous = 0;
+  let grossProfit = 0, grossLoss = 0, totalCost = 0, grossPnlSum = 0;
   let bestTrade = 0, worstTrade = 0;
   let winStreak = 0, lossStreak = 0, maxWinStreak = 0, maxLossStreak = 0;
+  let sumR = 0, rCount = 0, sumWin = 0, sumLoss = 0;
   const closed = [];
 
   for (const sig of trades) {
@@ -29390,19 +29564,32 @@ function computeBacktestMetrics(trades, cfg) {
     if (!Number.isFinite(exit)) continue;
 
     /* Use strategy-specific realized P&L if available (e.g., Grid Scalper V2) */
-    let pnl, units;
+    let pnl, units, grossPnl, cost = 0, effEntry = entry, effExit = exit;
     if (Number.isFinite(sig.closedProfit)) {
-      pnl = sig.closedProfit;
+      grossPnl = sig.closedProfit;
+      pnl = grossPnl;
       units = 0; /* P&L is pre-computed; units don't apply */
     } else {
       units = cfg.sizingMode === "risk"
         ? (riskDist > 0 ? (balance * (+cfg.riskPercent || 0) / 100) / riskDist : 0)
         : (+cfg.lotSize || 0) * contractSize;
-      pnl = backtestDirSign(sig.dir) * (exit - entry) * units;
+      const sign = backtestDirSign(sig.dir);
+      grossPnl = sign * (exit - entry) * units;
+      if (costs.enabled) {
+        const lots = contractSize > 0 ? units / contractSize : 0;
+        const c = applyBacktestCosts(entry, exit, sig.dir, lots, costs);
+        effEntry = c.effEntry; effExit = c.effExit;
+        pnl = sign * (effExit - effEntry) * units - c.commission;
+        cost = grossPnl - pnl;
+      } else {
+        pnl = grossPnl;
+      }
     }
     balance += pnl;
+    totalCost += cost;
+    grossPnlSum += grossPnl;
 
-    if (pnl > 0) { grossProfit += pnl; } else if (pnl < 0) { grossLoss += -pnl; }
+    if (pnl > 0) { grossProfit += pnl; sumWin += pnl; } else if (pnl < 0) { grossLoss += -pnl; sumLoss += -pnl; }
     if (pnl > bestTrade)  bestTrade = pnl;
     if (pnl < worstTrade) worstTrade = pnl;
 
@@ -29410,6 +29597,7 @@ function computeBacktestMetrics(trades, cfg) {
     else if (sig.result === "LOSS")      { losses++; lossStreak++; winStreak = 0; }
     else if (sig.result === "BREAKEVEN") { breakevens++; winStreak = 0; lossStreak = 0; }
     else                                 { expired++; winStreak = 0; lossStreak = 0; }
+    if (sig.ambiguous === true || sig._ambiguous === true) ambiguous++;
     if (winStreak  > maxWinStreak)  maxWinStreak  = winStreak;
     if (lossStreak > maxLossStreak) maxLossStreak = lossStreak;
 
@@ -29419,15 +29607,26 @@ function computeBacktestMetrics(trades, cfg) {
     const ddPct = peak > 0 ? (dd / peak) * 100 : 0;
     if (ddPct > maxDDPct) maxDDPct = ddPct;
 
+    /* Net R-multiple after costs: realised move (incl. cost drag) / initial risk. */
+    let rMultiple = null;
+    if (riskDist > 0) {
+      const netMove = units > 0 ? pnl / units : backtestDirSign(sig.dir) * (exit - entry);
+      rMultiple = +(netMove / riskDist).toFixed(3);
+      sumR += rMultiple; rCount++;
+    }
+
     closed.push({
       strategy: sig.strategy, dir: sig.dir, result: sig.result,
       entry, sl, tp: Number.isFinite(sig.tp) ? +sig.tp : null, exit,
+      effEntry: +effEntry.toFixed(6), effExit: +effExit.toFixed(6),
       epoch: sig.epoch || null, exitEpoch: sig.exitEpoch || null,
-      units: +units.toFixed(6), pnl: +pnl.toFixed(4), balance: +balance.toFixed(4),
-      rMultiple: riskDist > 0 ? +((backtestDirSign(sig.dir) * (exit - entry)) / riskDist).toFixed(3) : null,
+      units: +units.toFixed(6), pnl: +pnl.toFixed(4), grossPnl: +grossPnl.toFixed(4), cost: +cost.toFixed(4),
+      balance: +balance.toFixed(4),
+      rMultiple,
       partialTpHit: sig.partialTpHit === true,
       trailingUsed: Number.isFinite(sig.trailingSL),
-      breakeven: sig._breakeven === true
+      breakeven: sig._breakeven === true,
+      ambiguous: sig.ambiguous === true || sig._ambiguous === true
     });
     equityCurve.push({
       idx: closed.length, epoch: sig.exitEpoch || sig.epoch || null,
@@ -29436,23 +29635,66 @@ function computeBacktestMetrics(trades, cfg) {
   }
   const decided   = wins + losses;
   const netProfit = balance - initial;
+  const avgWin  = wins   > 0 ? sumWin  / wins   : 0;
+  const avgLoss = losses > 0 ? sumLoss / losses : 0;
 
   return {
     totalTrades: closed.length,
-    wins, losses, breakevens, expired,
+    wins, losses, breakevens, expired, ambiguous,
+    ambiguousPct: closed.length > 0 ? (ambiguous / closed.length) * 100 : 0,
     winRate: decided > 0 ? (wins / decided) * 100 : 0,
     netProfit,
+    grossNetProfit: grossPnlSum,
+    totalCost,
     profitPct: (netProfit / initial) * 100,
     profitFactor: grossLoss > 0 ? grossProfit / grossLoss : (grossProfit > 0 ? Infinity : 0),
     grossProfit, grossLoss,
+    avgWin, avgLoss,
+    payoffRatio: avgLoss > 0 ? avgWin / avgLoss : (avgWin > 0 ? Infinity : 0),
     maxDrawdown: maxDD,
     maxDrawdownPct: maxDDPct,
     initialBalance: initial,
     finalBalance: balance,
     expectancy: closed.length > 0 ? netProfit / closed.length : 0,
+    expectancyR: rCount > 0 ? sumR / rCount : null,
     bestTrade, worstTrade, maxWinStreak, maxLossStreak,
+    costs: { spreadPct: costs.spreadPct, slippagePct: costs.slippagePct, commissionPerLot: costs.commissionPerLot, enabled: costs.enabled },
+    tieRule: typeof getSlTpTieRule === "function" ? getSlTpTieRule() : "optimistic",
     trades: closed,
     equityCurve
+  };
+}
+
+/**
+ * Split a trade list at `splitEpoch` into in-sample / out-of-sample halves
+ * and grade each independently (both start from the initial balance), then
+ * attach a robustness verdict. A strategy is only "robust" when BOTH halves
+ * show positive expectancy after costs and the out-of-sample half has a
+ * profit factor ≥ 1 on a minimum sample — a profitable in-sample result that
+ * fails out-of-sample is the signature of over-fitting and is flagged.
+ */
+const BT_OOS_MIN_TRADES = 5;
+function computeBacktestOosSplit(trades, cfg, splitEpoch) {
+  const key = t => Number.isFinite(t.epoch) ? t.epoch : t.exitEpoch;
+  const inSample  = trades.filter(t => !(key(t) >= splitEpoch));
+  const outSample = trades.filter(t => key(t) >= splitEpoch);
+  const is  = computeBacktestMetrics(inSample, cfg);
+  const oos = computeBacktestMetrics(outSample, cfg);
+  let verdict, reason;
+  if (oos.totalTrades < BT_OOS_MIN_TRADES) {
+    verdict = "insufficient"; reason = `Only ${oos.totalTrades} out-of-sample trade(s) — need ≥${BT_OOS_MIN_TRADES} to judge robustness.`;
+  } else if (is.expectancy > 0 && oos.expectancy > 0 && oos.profitFactor >= 1) {
+    verdict = "robust"; reason = "Positive expectancy after costs both in-sample and out-of-sample.";
+  } else if (is.expectancy > 0 && oos.expectancy <= 0) {
+    verdict = "overfit"; reason = "Profitable in-sample but loses out-of-sample — likely curve-fit to the training window.";
+  } else {
+    verdict = "unprofitable"; reason = "Negative expectancy after costs in the training window.";
+  }
+  return {
+    splitEpoch,
+    inSample:  { totalTrades: is.totalTrades, netProfit: is.netProfit, profitPct: is.profitPct, profitFactor: is.profitFactor, winRate: is.winRate, expectancy: is.expectancy, expectancyR: is.expectancyR, maxDrawdownPct: is.maxDrawdownPct },
+    outSample: { totalTrades: oos.totalTrades, netProfit: oos.netProfit, profitPct: oos.profitPct, profitFactor: oos.profitFactor, winRate: oos.winRate, expectancy: oos.expectancy, expectancyR: oos.expectancyR, maxDrawdownPct: oos.maxDrawdownPct },
+    verdict, reason
   };
 }
 
@@ -29481,6 +29723,7 @@ function _btHarvest(strategy, sink, candle) {
       closedProfit: s.closedProfit || null,
       epoch: s.epoch || null,
       exitEpoch: candle ? candle.epoch : null,
+      ambiguous: s._ambiguous === true,
       _origSl: s._origSl || null,
       _origTp: s._origTp || null
     });
@@ -29673,7 +29916,7 @@ function _btStep(candle) {
  * exact 1:1 risk/reward the trade counts as a WIN.
  */
 function _btMirrorBothHit(riskDist, rewardDist) {
-  return rewardDist <= riskDist ? "WIN" : "LOSS";
+  return resolveAmbiguousBothHit(riskDist, rewardDist);
 }
 
 /**
@@ -29708,6 +29951,7 @@ function _btMirrorOppositeTrade(t, data, epochIndex) {
   let result = "EXPIRED";
   let exitPrice = t.entry;
   let exitEpoch = t.exitEpoch;
+  let ambiguous = false;
 
   if (startIdx != null) {
     for (let i = startIdx + 1; i < data.length; i++) {
@@ -29715,6 +29959,7 @@ function _btMirrorOppositeTrade(t, data, epochIndex) {
       const slHit = newDir === "BULL" ? c.low <= newSl : c.high >= newSl;
       const tpHit = newDir === "BULL" ? c.high >= newTp : c.low <= newTp;
       if (slHit && tpHit) {
+        ambiguous = true;
         result = _btMirrorBothHit(riskDist, rewardDist);
         exitPrice = result === "WIN" ? newTp : newSl;
         exitEpoch = c.epoch;
@@ -29737,7 +29982,7 @@ function _btMirrorOppositeTrade(t, data, epochIndex) {
     entry: t.entry, sl: newSl, tp: newTp,
     exitPrice, closedPrice: null, trailingSL: null,
     partialTpHit: false, _breakeven: false,
-    closedProfit: null,
+    closedProfit: null, ambiguous,
     epoch: t.epoch, exitEpoch
   };
 }
@@ -29925,7 +30170,7 @@ function _btAggregateStrategyResults(rows, initialBalance, cfg) {
   all.sort((a, b) => (a.exitEpoch || a.epoch || 0) - (b.exitEpoch || b.epoch || 0));
 
   let balance = initial, peak = initial, maxDD = 0, maxDDPct = 0;
-  let wins = 0, losses = 0, breakevens = 0, expired = 0;
+  let wins = 0, losses = 0, breakevens = 0, expired = 0, ambiguous = 0, totalCost = 0;
   let grossProfit = 0, grossLoss = 0, bestTrade = 0, worstTrade = 0;
   let winStreak = 0, lossStreak = 0, maxWinStreak = 0, maxLossStreak = 0;
   const equityCurve = [{ idx: 0, epoch: null, balance: initial, equity: initial, pnl: 0 }];
@@ -29940,7 +30185,11 @@ function _btAggregateStrategyResults(rows, initialBalance, cfg) {
       if (riskDist > 0 && Number.isFinite(cfg.riskPercent)) {
         const riskUnits = (balance * (+cfg.riskPercent || 0) / 100) / riskDist;
         const dir = (t.dir === "BULL" ? 1 : -1);
-        pnl = dir * (t.exit - t.entry) * riskUnits;
+        /* Cost-adjusted fills were already computed per trade; reuse them so
+           the portfolio row stays net of spread/slippage. */
+        const eIn  = Number.isFinite(t.effEntry) ? t.effEntry : t.entry;
+        const eOut = Number.isFinite(t.effExit)  ? t.effExit  : t.exit;
+        pnl = dir * (eOut - eIn) * riskUnits;
       }
     }
     
@@ -29952,6 +30201,8 @@ function _btAggregateStrategyResults(rows, initialBalance, cfg) {
     else if (t.result === "LOSS")      { losses++; lossStreak++; winStreak = 0; }
     else if (t.result === "BREAKEVEN") { breakevens++; winStreak = 0; lossStreak = 0; }
     else                               { expired++; winStreak = 0; lossStreak = 0; }
+    if (t.ambiguous === true) ambiguous++;
+    totalCost += +t.cost || 0;
     if (winStreak  > maxWinStreak)  maxWinStreak  = winStreak;
     if (lossStreak > maxLossStreak) maxLossStreak = lossStreak;
     if (balance > peak) peak = balance;
@@ -29966,7 +30217,9 @@ function _btAggregateStrategyResults(rows, initialBalance, cfg) {
   const netProfit = balance - initial;
   return {
     totalTrades: all.length,
-    wins, losses, breakevens, expired,
+    wins, losses, breakevens, expired, ambiguous,
+    ambiguousPct: all.length > 0 ? (ambiguous / all.length) * 100 : 0,
+    totalCost,
     winRate: decided > 0 ? (wins / decided) * 100 : 0,
     netProfit,
     profitPct: (netProfit / initial) * 100,
@@ -29981,6 +30234,30 @@ function _btAggregateStrategyResults(rows, initialBalance, cfg) {
     trades: all,
     equityCurve
   };
+}
+
+/**
+ * Validate/normalise externally supplied candles for a replay: numeric OHLC,
+ * ascending unique epochs, clipped to [fromSec, toSec]. Rejects candles whose
+ * high/low do not bracket open/close (corrupt rows would silently distort SL/TP
+ * grading).
+ */
+function _btNormalizeCandles(arr, fromSec, toSec) {
+  const out = [];
+  const seen = new Set();
+  for (const c of arr) {
+    if (!c) continue;
+    const o = +c.open, h = +c.high, l = +c.low, cl = +c.close, e = Math.floor(+c.epoch);
+    if (![o, h, l, cl, e].every(Number.isFinite)) continue;
+    if (h < Math.max(o, cl) || l > Math.min(o, cl)) continue;
+    if (Number.isFinite(fromSec) && e < fromSec) continue;
+    if (Number.isFinite(toSec) && e > toSec) continue;
+    if (seen.has(e)) continue;
+    seen.add(e);
+    out.push({ open: o, high: h, low: l, close: cl, epoch: e });
+  }
+  out.sort((a, b) => a.epoch - b.epoch);
+  return out;
 }
 
 /**
@@ -30003,6 +30280,20 @@ function _btAggregateStrategyResults(rows, initialBalance, cfg) {
  *   does), then re-resolve WIN/LOSS/EXPIRED against the raw candle series.
  *   true/"all" reverses every strategy; "live" reverses only strategies whose
  *   live Opposite Mode toggle is on; "compare" reports both variants.
+ * @param {object|null} [cfg.costs]  execution-cost model { spreadPct, slippagePct,
+ *   commissionPerLot }; omitted fields use the symbol's conservative defaults
+ *   (getDefaultBacktestCosts). Pass `null` for a frictionless run.
+ * @param {number} [cfg.oosSplitPct]  reserve the LAST n% of the date range as an
+ *   out-of-sample window; each result row then carries an `oos` block with
+ *   in-sample vs out-of-sample metrics and a robustness verdict. 0/omitted = off.
+ * @param {"conservative"|"optimistic"} [cfg.tieRule]  same-candle SL/TP rule
+ *   (see getSlTpTieRule); defaults to the shared live setting.
+ * @param {object[]|Object<string,object[]>} [cfg.candles]  pre-loaded OHLC candles
+ *   ({open,high,low,close,epoch}) instead of downloading — either one array for
+ *   a single symbol or a map keyed by symbol. Enables deterministic replays and
+ *   validation against externally sourced (e.g. MT5-exported) data.
+ * @param {Function} [cfg.fetchHistory]  custom (symbol, granularity, fromSec, toSec,
+ *   onProgress) → Promise<{data,truncated}|candle[]> loader (tests / alt feeds).
  * @param {Function} [cfg.onStatus]
  * @returns {Promise<object>} exportable backtest report
  */
@@ -30046,6 +30337,12 @@ async function runStrategyBacktest(cfg) {
     throw new Error("Grid Scalper V2 uses fixed lot sizing and cannot be run in Risk % mode. Select Lot Size or disable Grid Scalper V2.");
   }
 
+  const oosSplitPct = Number.isFinite(+cfg.oosSplitPct) ? Math.min(90, Math.max(0, +cfg.oosSplitPct)) : 0;
+  const oosSplitEpoch = oosSplitPct > 0 ? Math.floor(endSec - (endSec - startSec) * oosSplitPct / 100) : null;
+  const costsCfg = cfg.costs === undefined ? {} : cfg.costs;   /* {} → symbol defaults */
+  const injectedCandles = cfg.candles || null;
+  const historyLoader = typeof cfg.fetchHistory === "function" ? cfg.fetchHistory : backtestFetchHistory;
+
   backtestEngineRunning = true;
   backtestAbortRequested = false;
   if (oppositeMode === "all") addLog("🔄 Backtest Opposite Mode enabled — every signal will be replayed reversed.");
@@ -30058,14 +30355,17 @@ async function runStrategyBacktest(cfg) {
 
   const snapshot = _snapshotChartGlobals();
   const strategySnapshot = _btSnapshotStrategyState();
+  const storageSnapshot = _btSnapshotLocalStorage();
   const prevHistorical = _historicalProcessing;
   const prevMultiPanel = _multiPanelProcessing;
   const prevGranOverride = _multiPanelGran;
+  const prevTieRule = getSlTpTieRule();
 
   try {
     /* Silence every live-only side effect for the whole replay. */
     _historicalProcessing = true;
     _multiPanelGran = granularity;
+    if (cfg.tieRule) setSlTpTieRule(cfg.tieRule);
 
     const results = [];
     const perSymbol = [];
@@ -30083,8 +30383,15 @@ async function runStrategyBacktest(cfg) {
         _btSilent = false;   /* download/setup messages stay visible */
         status(`${symTag}Downloading historical candles…`);
         const warmupSec = startSec - BT_WARMUP_CANDLES * granularity;
-        const result = await backtestFetchHistory(sym, granularity, warmupSec, endSec,
-          n => status(`${symTag}Downloading historical candles… ${n}`));
+        let result;
+        if (injectedCandles) {
+          const arr = Array.isArray(injectedCandles) ? injectedCandles : injectedCandles[sym];
+          if (!Array.isArray(arr)) throw new Error(`No pre-loaded candles supplied for ${sym}.`);
+          result = { data: _btNormalizeCandles(arr, warmupSec, endSec), truncated: false, injected: true };
+        } else {
+          result = await historyLoader(sym, granularity, warmupSec, endSec,
+            n => status(`${symTag}Downloading historical candles… ${n}`));
+        }
 
         /* Unwrap the result object to handle both format: { data, truncated } and legacy array */
         data = (result && result.data) || result || [];
@@ -30130,22 +30437,34 @@ async function runStrategyBacktest(cfg) {
           if (backtestAbortRequested) break;
           const strategy = requested[s];
           const label = `${symTag}${strategy.label} (${s + 1}/${requested.length})`;
+          const stratIdx = s, stratCount = requested.length;
           const normalTrades = await _btReplayStrategy(strategy, data, startSec,
-            (i, n) => status(`${label} — ${Math.round(i / n * 100)}%`), false);
+            (i, n) => {
+              status(`${label} — ${Math.round(i / n * 100)}%`);
+              /* overall progress across symbols × strategies for the panel's progress bar */
+              if (typeof cfg.onProgress === "function") {
+                const unit = 1 / (symbols.length * stratCount);
+                cfg.onProgress((y * stratCount + stratIdx) * unit + (i / n) * unit, 1);
+              }
+            }, false);
           for (const opposite of variantsById[strategy.id]) {
             const trades = opposite ? _btMirrorTrades(normalTrades, data) : normalTrades;
-            const metrics = computeBacktestMetrics(trades, {
+            const metricCfg = {
               symbol: sym, startSec, endSec,
               initialBalance: +cfg.initialBalance,
               sizingMode,
               lotSize: +cfg.lotSize || 0,
-              riskPercent: +cfg.riskPercent || 0
-            });
-            results.push(Object.assign({
+              riskPercent: +cfg.riskPercent || 0,
+              costs: costsCfg
+            };
+            const metrics = computeBacktestMetrics(trades, metricCfg);
+            const row = Object.assign({
               symbol: sym, strategyId: strategy.id,
               strategy: opposite ? `${strategy.label} 🔄 Opposite` : strategy.label,
               opposite
-            }, metrics));
+            }, metrics);
+            if (oosSplitEpoch != null) row.oos = computeBacktestOosSplit(trades, metricCfg, oosSplitEpoch);
+            results.push(row);
           }
         }
       } finally {
@@ -30160,13 +30479,26 @@ async function runStrategyBacktest(cfg) {
         for (const opposite of variantsById[strategy.id]) {
           const rows = results.filter(r => r.strategyId === strategy.id && !!r.opposite === opposite && !r.aggregate);
           if (rows.length === 0) continue;
-          results.push(Object.assign({
+          const aggRow = Object.assign({
             symbol: `ALL (${rows.length} symbols)`,
             strategyId: strategy.id,
             strategy: opposite ? `${strategy.label} 🔄 Opposite` : strategy.label,
             opposite,
             aggregate: true
-          }, _btAggregateStrategyResults(rows, +cfg.initialBalance, cfg)));
+          }, _btAggregateStrategyResults(rows, +cfg.initialBalance, cfg));
+          /* Portfolio rows need their own holdout verdict, otherwise the
+             recommendation gate (which only ranks aggregate rows when several
+             symbols were tested) could never approve anything. */
+          if (oosSplitEpoch != null) {
+            const merged = [];
+            for (const r of rows) for (const t of (r.trades || [])) merged.push(Object.assign({ symbol: r.symbol }, t));
+            merged.sort((a, b) => (a.exitEpoch || a.epoch || 0) - (b.exitEpoch || b.epoch || 0));
+            aggRow.oos = computeBacktestOosSplit(merged, {
+              initialBalance: +cfg.initialBalance || 0, sizingMode, lotSize: +cfg.lotSize || 0,
+              riskPercent: +cfg.riskPercent || 0, costs: costsCfg
+            }, oosSplitEpoch);
+          }
+          results.push(aggRow);
         }
       }
     }
@@ -30184,6 +30516,11 @@ async function runStrategyBacktest(cfg) {
         lotSize: +cfg.lotSize || null,
         riskPercent: +cfg.riskPercent || null,
         oppositeMode,
+        costs: costsCfg === null ? null : normalizeBacktestCosts(costsCfg, symbol),
+        tieRule: getSlTpTieRule(),
+        oosSplitPct,
+        oosSplitEpoch,
+        dataSource: injectedCandles ? "injected" : (historyLoader === backtestFetchHistory ? "deriv_ws" : "custom"),
         settings: firstSettings,
         settingsBySymbol
       },
@@ -30196,12 +30533,18 @@ async function runStrategyBacktest(cfg) {
   } finally {
     _btSilent = false;
     _btActiveStrategyId = null;
+    setSlTpTieRule(prevTieRule);
     _historicalProcessing = prevHistorical;
     _multiPanelProcessing = prevMultiPanel;
     _multiPanelGran = prevGranOverride;
     _restoreChartGlobals(snapshot);
     _btRestoreStrategyState(strategySnapshot);
+    _btRestoreLocalStorage(storageSnapshot);
     backtestEngineRunning = false;
+    /* Strategies rendered simulated signals into the live banners/tickers/stats
+       during the replay; redraw everything from the restored live state so no
+       backtest trade is left visible as if it were real. */
+    _btRefreshLiveUI();
   }
 }
 
@@ -30213,8 +30556,17 @@ function abortStrategyBacktest() { backtestAbortRequested = true; }
  * ------------------------------------------------------------------------- */
 
 const BACKTEST_REPORT_COLUMNS = Object.freeze([
-  "Symbol", "Strategy", "Trades", "Win Rate", "Profit", "Profit %", "Drawdown", "Profit Factor"
+  "Symbol", "Strategy", "Trades", "Win Rate", "Profit", "Profit %", "Drawdown", "Profit Factor",
+  "Expectancy (R)", "Costs", "Ambiguous", "OOS"
 ]);
+
+/** Short label for a result row's out-of-sample verdict ("--" when no holdout was configured). */
+function _btOosLabel(r) {
+  const o = r && r.oos;
+  if (!o) return "--";
+  const tag = { robust: "✓ robust", overfit: "✗ overfit", unprofitable: "✗ unprofitable", insufficient: "? thin" }[o.verdict] || o.verdict;
+  return o.outSample && Number.isFinite(o.outSample.netProfit) ? `${tag} (${_btNum(o.outSample.netProfit, 2)})` : tag;
+}
 
 function _btNum(v, d = 2) { return Number.isFinite(v) ? v.toFixed(d) : "--"; }
 function _btPF(v) { return v === Infinity ? "∞" : _btNum(v, 2); }
@@ -30255,10 +30607,19 @@ function computeBacktestRecommendation(report) {
   }
   const ranked = rankBacktestResults(report);
   if (ranked.length === 0) return { ok: false, reason: "No results to rank yet." };
-  // Filter for strategies that meet the minimum trade count and have positive net profit
-  const eligible = ranked.filter(r => r.totalTrades >= BT_RECOMMENDATION_MIN_TRADES && r.netProfit > 0);
+  /* Eligibility is judged on expectancy after costs — never on win rate alone —
+     and, when a holdout was configured, on the strategy surviving its
+     out-of-sample window. */
+  const oosEnabled = !!(report.config && report.config.oosSplitPct > 0);
+  const profitable = ranked.filter(r => r.totalTrades >= BT_RECOMMENDATION_MIN_TRADES && r.netProfit > 0 && (r.expectancy == null || r.expectancy > 0));
+  if (profitable.length === 0) {
+    return { ok: false, reason: `Too few trades or no strategy with positive expectancy after costs in this window — widen the date range or add more strategies.` };
+  }
+  const eligible = oosEnabled ? profitable.filter(r => r.oos && r.oos.verdict === "robust") : profitable;
   if (eligible.length === 0) {
-    return { ok: false, reason: `Too few trades or no profitable strategy in this window — widen the date range or add more strategies.` };
+    const best = profitable[0];
+    const why = best.oos ? (best.oos.reason || best.oos.verdict) : "no out-of-sample result";
+    return { ok: false, reason: `${best.strategy} is profitable in-sample but failed the out-of-sample holdout (${why}). Profit that does not survive unseen data is not evidence — nothing is recommended.` };
   }
   const top = eligible[0];
   const runnerUp = eligible.find(r => r !== top && r.strategyId !== top.strategyId);
@@ -30268,6 +30629,8 @@ function computeBacktestRecommendation(report) {
     mode: top.opposite ? "opposite" : "normal",
     trades: top.totalTrades, winRate: top.winRate, profitPct: top.profitPct,
     profitFactor: top.profitFactor, drawdown: top.maxDrawdownPct,
+    expectancyR: top.expectancyR, totalCost: top.totalCost, ambiguousPct: top.ambiguousPct,
+    oos: top.oos || null,
     runnerUp: runnerUp ? runnerUp.strategy : null
   };
 }
@@ -30284,7 +30647,11 @@ function buildBacktestReportRows(report) {
     Profit: _btNum(r.netProfit, 2),
     "Profit %": `${_btNum(r.profitPct, 2)}%`,
     Drawdown: `${_btNum(r.maxDrawdownPct, 2)}%`,
-    "Profit Factor": _btPF(r.profitFactor)
+    "Profit Factor": _btPF(r.profitFactor),
+    "Expectancy (R)": Number.isFinite(r.expectancyR) ? _btNum(r.expectancyR, 2) : "--",
+    Costs: _btNum(r.totalCost, 2),
+    Ambiguous: Number.isFinite(r.ambiguousPct) ? `${_btNum(r.ambiguousPct, 0)}%` : "--",
+    OOS: _btOosLabel(r)
   }));
 }
 
@@ -30310,6 +30677,31 @@ function exportBacktestCSV(report = lastBacktestReport) {
   if (rows.length === 0) return "";
   const esc = v => `"${String(v).replace(/"/g, '""')}"`;
   return [BACKTEST_REPORT_COLUMNS.join(","), ...rows.map(r => BACKTEST_REPORT_COLUMNS.map(c => esc(r[c])).join(","))].join("\n");
+}
+
+const BT_TRADE_CSV_COLUMNS = Object.freeze([
+  "Symbol", "Strategy", "Mode", "EntryTime", "ExitTime", "Dir", "Result", "Entry", "SL", "TP", "Exit",
+  "EffEntry", "EffExit", "Units", "R", "GrossPnl", "Cost", "NetPnl", "Balance", "Ambiguous", "PartialTP", "Trailing", "BreakEven"
+]);
+
+/** One row per simulated trade across every result row (aggregates excluded to avoid double counting). */
+function exportBacktestTradesCSV(report = lastBacktestReport) {
+  if (!report || !Array.isArray(report.results)) return "";
+  const esc = v => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
+  const iso = e => Number.isFinite(e) ? new Date(e * 1000).toISOString() : "";
+  const lines = [BT_TRADE_CSV_COLUMNS.join(",")];
+  for (const r of report.results) {
+    if (r.aggregate || !Array.isArray(r.trades)) continue;
+    for (const t of r.trades) {
+      lines.push([
+        r.symbol || (report.config && report.config.symbol) || "", r.strategy, r.opposite ? "opposite" : "normal",
+        iso(t.epoch), iso(t.exitEpoch), t.dir, t.result, t.entry, t.sl, t.tp, t.exit,
+        t.effEntry, t.effExit, t.units, t.rMultiple, t.grossPnl, t.cost, t.pnl, t.balance,
+        t.ambiguous ? 1 : 0, t.partialTpHit ? 1 : 0, t.trailingUsed ? 1 : 0, t.breakeven ? 1 : 0
+      ].map(esc).join(","));
+    }
+  }
+  return lines.length > 1 ? lines.join("\n") : "";
 }
 
 /** Equity curve points for a strategy — kept internally for future charting. */
@@ -30384,12 +30776,19 @@ function _btSetStatus(text) {
   if (el) el.textContent = text;
 }
 
+let _btSelectedResultIdx = null;
+
 function _btRenderResults(report) {
   const body = document.getElementById("btResultsBody");
   const wrap = document.getElementById("btResults");
   if (!body || !wrap) return;
   const rows = buildBacktestReportRows(report);
-  if (rows.length === 0) { wrap.style.display = "none"; body.innerHTML = ""; return; }
+  if (rows.length === 0) {
+    wrap.style.display = "none"; body.innerHTML = "";
+    _btSelectedResultIdx = null;
+    _btRenderSummaryCards(null); _btRenderEquity(null); _btRenderTrades(null);
+    return;
+  }
   wrap.style.display = "";
 
   /* Keep the header in step with BACKTEST_REPORT_COLUMNS. */
@@ -30405,21 +30804,238 @@ function _btRenderResults(report) {
     head.appendChild(htr);
   }
 
+  /* Default inspection target: the ranked best row (or the first one). */
+  const ranked = rankBacktestResults(report);
+  if (_btSelectedResultIdx == null || _btSelectedResultIdx >= report.results.length) {
+    _btSelectedResultIdx = ranked.length > 0 ? report.results.indexOf(ranked[0]) : 0;
+  }
+
   body.innerHTML = "";
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
     const result = report.results[i];
     const net = result.netProfit;
     const tr = document.createElement("tr");
+    tr.dataset.idx = String(i);
+    tr.tabIndex = 0;
+    tr.title = "Click to inspect equity curve and trades";
     if (result.aggregate) tr.style.fontWeight = "600";
+    if (i === _btSelectedResultIdx) tr.classList.add("bt-row-selected");
     for (const col of BACKTEST_REPORT_COLUMNS) {
       const td = document.createElement("td");
       td.textContent = r[col];
-      if (col === "Profit" || col === "Profit %") td.style.color = net >= 0 ? "#22c55e" : "#ef4444";
+      if (col === "Profit" || col === "Profit %" || col === "Expectancy (R)") {
+        const v = col === "Expectancy (R)" ? result.expectancyR : net;
+        if (Number.isFinite(v)) td.style.color = v >= 0 ? "#22c55e" : "#ef4444";
+      }
+      if (col === "OOS" && result.oos) td.classList.add(`bt-oos-${result.oos.verdict}`);
+      if (col === "Ambiguous" && result.ambiguousPct > 25) td.classList.add("bt-warn");
       tr.appendChild(td);
     }
+    const select = () => {
+      _btSelectedResultIdx = i;
+      for (const row of body.querySelectorAll("tr")) row.classList.toggle("bt-row-selected", row === tr);
+      _btRenderSummaryCards(result); _btRenderEquity(result); _btRenderTrades(result);
+    };
+    tr.addEventListener("click", select);
+    tr.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(); } });
     body.appendChild(tr);
   }
+  const selected = report.results[_btSelectedResultIdx] || report.results[0];
+  _btRenderSummaryCards(selected); _btRenderEquity(selected); _btRenderTrades(selected);
+}
+
+/** KPI cards for the inspected result row — the numbers a trader needs before win rate. */
+function _btRenderSummaryCards(result) {
+  const el = document.getElementById("btSummary");
+  if (!el) return;
+  if (!result) { el.style.display = "none"; el.innerHTML = ""; return; }
+  el.style.display = "";
+  const sign = v => Number.isFinite(v) ? (v >= 0 ? "pos" : "neg") : "";
+  const cards = [
+    { k: "Net profit", v: `${_btNum(result.netProfit, 2)} (${_btNum(result.profitPct, 2)}%)`, cls: sign(result.netProfit) },
+    { k: "Expectancy / trade", v: `${_btNum(result.expectancy, 2)}${Number.isFinite(result.expectancyR) ? ` · ${_btNum(result.expectancyR, 2)}R` : ""}`, cls: sign(result.expectancy) },
+    { k: "Profit factor", v: _btPF(result.profitFactor), cls: result.profitFactor >= 1 ? "pos" : "neg" },
+    { k: "Max drawdown", v: `${_btNum(result.maxDrawdown, 2)} (${_btNum(result.maxDrawdownPct, 2)}%)`, cls: result.maxDrawdownPct > 20 ? "neg" : "" },
+    { k: "Trades · W / L / BE", v: `${result.totalTrades} · ${result.wins} / ${result.losses} / ${result.breakevens || 0}` },
+    { k: "Win rate · payoff", v: `${_btNum(result.winRate, 1)}% · ${_btPF(result.payoffRatio)}` },
+    { k: "Avg win / avg loss", v: `${_btNum(result.avgWin, 2)} / ${_btNum(result.avgLoss, 2)}` },
+    { k: "Execution costs", v: `${_btNum(result.totalCost, 2)}${Number.isFinite(result.grossNetProfit) ? ` of ${_btNum(result.grossNetProfit, 2)} gross` : ""}`, cls: result.totalCost > Math.abs(result.grossNetProfit || 0) * 0.5 ? "neg" : "" },
+    { k: "Ambiguous SL/TP candles", v: `${result.ambiguous || 0} (${_btNum(result.ambiguousPct, 0)}%)`, cls: result.ambiguousPct > 25 ? "neg" : "" },
+    { k: "Streaks (W / L)", v: `${result.maxWinStreak || 0} / ${result.maxLossStreak || 0}` }
+  ];
+  if (result.oos) {
+    const o = result.oos;
+    cards.push({ k: `Out-of-sample (${o.verdict})`, v: `IS ${_btNum(o.inSample.netProfit, 2)} → OOS ${_btNum(o.outSample.netProfit, 2)} over ${o.outSample.totalTrades} trades`, cls: o.verdict === "robust" ? "pos" : (o.verdict === "insufficient" ? "" : "neg") });
+  }
+  el.innerHTML = "";
+  for (const c of cards) {
+    const d = document.createElement("div");
+    d.className = `bt-kpi ${c.cls || ""}`.trim();
+    const k = document.createElement("span"); k.className = "bt-kpi-k"; k.textContent = c.k;
+    const v = document.createElement("span"); v.className = "bt-kpi-v"; v.textContent = c.v;
+    d.appendChild(k); d.appendChild(v);
+    el.appendChild(d);
+  }
+}
+
+/** Draw balance curve + drawdown shading + OOS split marker on the panel canvas. */
+function _btRenderEquity(result) {
+  const wrap = document.getElementById("btEquityWrap");
+  const canvas = document.getElementById("btEquityCanvas");
+  if (!wrap || !canvas) return;
+  const curve = result && Array.isArray(result.equityCurve) ? result.equityCurve : [];
+  if (curve.length < 2) { wrap.style.display = "none"; return; }
+  wrap.style.display = "";
+  const title = document.getElementById("btEquityTitle");
+  if (title) title.textContent = `Equity — ${result.strategy}${result.symbol ? ` · ${result.symbol}` : ""}${result.opposite ? " · opposite" : ""}`;
+
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = Math.max(240, canvas.clientWidth || (canvas.parentElement && canvas.parentElement.clientWidth) || 600);
+  const cssH = 180;
+  canvas.width = Math.round(cssW * dpr); canvas.height = Math.round(cssH * dpr);
+  canvas.style.height = `${cssH}px`;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  const pad = { l: 56, r: 12, t: 12, b: 22 };
+  const w = cssW - pad.l - pad.r, h = cssH - pad.t - pad.b;
+  const vals = curve.map(p => p.balance);
+  let min = Math.min(...vals), max = Math.max(...vals);
+  if (max === min) { max += 1; min -= 1; }
+  const yOf = v => pad.t + h - ((v - min) / (max - min)) * h;
+  const xOf = i => pad.l + (i / (curve.length - 1)) * w;
+
+  /* grid + axis labels */
+  ctx.strokeStyle = "rgba(148,163,184,0.15)"; ctx.lineWidth = 1;
+  ctx.fillStyle = "rgba(148,163,184,0.85)"; ctx.font = "10px system-ui, sans-serif"; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (let g = 0; g <= 4; g++) {
+    const v = min + ((max - min) * g) / 4, y = yOf(v);
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + w, y); ctx.stroke();
+    ctx.fillText(v.toFixed(v >= 1000 ? 0 : 2), pad.l - 6, y);
+  }
+
+  /* drawdown shading: area between running peak and balance */
+  ctx.beginPath();
+  let peak = vals[0];
+  ctx.moveTo(xOf(0), yOf(peak));
+  for (let i = 0; i < vals.length; i++) { peak = Math.max(peak, vals[i]); ctx.lineTo(xOf(i), yOf(peak)); }
+  for (let i = vals.length - 1; i >= 0; i--) ctx.lineTo(xOf(i), yOf(vals[i]));
+  ctx.closePath();
+  ctx.fillStyle = "rgba(239,68,68,0.16)"; ctx.fill();
+
+  /* initial balance reference */
+  const initY = yOf(vals[0]);
+  ctx.setLineDash([4, 4]); ctx.strokeStyle = "rgba(148,163,184,0.5)";
+  ctx.beginPath(); ctx.moveTo(pad.l, initY); ctx.lineTo(pad.l + w, initY); ctx.stroke();
+  ctx.setLineDash([]);
+
+  /* OOS split marker */
+  const splitEpoch = result.oos && result.oos.splitEpoch;
+  if (Number.isFinite(splitEpoch)) {
+    const idx = curve.findIndex(p => Number.isFinite(p.epoch) && p.epoch >= splitEpoch);
+    if (idx > 0) {
+      const x = xOf(idx);
+      ctx.fillStyle = "rgba(59,130,246,0.08)"; ctx.fillRect(x, pad.t, pad.l + w - x, h);
+      ctx.strokeStyle = "rgba(59,130,246,0.8)"; ctx.setLineDash([2, 3]);
+      ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + h); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = "rgba(96,165,250,0.95)"; ctx.textAlign = "left"; ctx.textBaseline = "top";
+      ctx.fillText("out-of-sample", x + 4, pad.t + 2);
+    }
+  }
+
+  /* balance line */
+  const up = vals[vals.length - 1] >= vals[0];
+  ctx.strokeStyle = up ? "#22c55e" : "#ef4444"; ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  for (let i = 0; i < vals.length; i++) { const x = xOf(i), y = yOf(vals[i]); i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); }
+  ctx.stroke();
+
+  /* x labels */
+  ctx.fillStyle = "rgba(148,163,184,0.85)"; ctx.textBaseline = "top";
+  const fmt = e => Number.isFinite(e) ? new Date(e * 1000).toISOString().slice(5, 16).replace("T", " ") : "";
+  const first = curve.find(p => Number.isFinite(p.epoch)), last = curve.slice().reverse().find(p => Number.isFinite(p.epoch));
+  ctx.textAlign = "left"; ctx.fillText(first ? fmt(first.epoch) : "start", pad.l, pad.t + h + 6);
+  ctx.textAlign = "right"; ctx.fillText(last ? fmt(last.epoch) : `${curve.length - 1} trades`, pad.l + w, pad.t + h + 6);
+}
+
+const BT_TRADE_TABLE_MAX = 500;
+
+/** Trade-by-trade inspection table with result/direction/ambiguity filters. */
+function _btRenderTrades(result) {
+  const wrap = document.getElementById("btTradesWrap");
+  const body = document.getElementById("btTradesBody");
+  if (!wrap || !body) return;
+  const trades = result && Array.isArray(result.trades) ? result.trades : [];
+  if (trades.length === 0) { wrap.style.display = "none"; body.innerHTML = ""; return; }
+  wrap.style.display = "";
+  const title = document.getElementById("btTradesTitle");
+  if (title) title.textContent = `Trades — ${result.strategy}${result.symbol ? ` · ${result.symbol}` : ""}`;
+
+  const val = id => { const el = document.getElementById(id); return el ? el.value : ""; };
+  const chk = id => { const el = document.getElementById(id); return !!(el && el.checked); };
+  const fRes = val("btTradeResultFilter"), fDir = val("btTradeDirFilter"), fAmb = chk("btTradeAmbiguousOnly");
+  const filtered = trades.filter(t => (!fRes || t.result === fRes) && (!fDir || t.dir === fDir) && (!fAmb || t.ambiguous));
+
+  const fmtT = e => Number.isFinite(e) ? new Date(e * 1000).toISOString().slice(0, 16).replace("T", " ") : "--";
+  const px = v => Number.isFinite(v) ? String(+v.toFixed(5)) : "--";
+  body.innerHTML = "";
+  const shown = filtered.slice(0, BT_TRADE_TABLE_MAX);
+  shown.forEach((t, i) => {
+    const tr = document.createElement("tr");
+    const flags = [t.ambiguous ? "⚠ ambiguous" : "", t.partialTpHit ? "partial TP" : "", t.trailingUsed ? "trailing" : "", t.breakeven ? "BE" : ""].filter(Boolean).join(", ");
+    const cells = [
+      String(trades.indexOf(t) + 1), fmtT(t.epoch), t.dir === "BULL" ? "▲ Buy" : "▼ Sell", t.result,
+      px(t.entry), px(t.sl), px(t.tp), px(t.exit), Number.isFinite(t.rMultiple) ? t.rMultiple.toFixed(2) : "--",
+      _btNum(t.grossPnl, 2), _btNum(t.cost, 2), _btNum(t.pnl, 2), _btNum(t.balance, 2), flags
+    ];
+    cells.forEach((c, ci) => {
+      const td = document.createElement("td");
+      td.textContent = c;
+      if (ci === 3) td.className = `bt-res-${String(t.result).toLowerCase()}`;
+      if (ci === 11 && Number.isFinite(t.pnl)) td.style.color = t.pnl >= 0 ? "#22c55e" : "#ef4444";
+      tr.appendChild(td);
+    });
+    if (t.ambiguous) tr.classList.add("bt-trade-ambiguous");
+    body.appendChild(tr);
+  });
+  const footer = document.getElementById("btTradesFooter");
+  if (footer) {
+    footer.textContent = `${filtered.length} of ${trades.length} trades shown${filtered.length > BT_TRADE_TABLE_MAX ? ` (first ${BT_TRADE_TABLE_MAX}; export Trades CSV for all)` : ""}.` +
+      (result.ambiguous > 0 ? ` ${result.ambiguous} trade(s) hit SL and TP in the same candle — graded by the "${result.tieRule}" rule because OHLC data cannot tell which came first.` : "");
+  }
+}
+
+/** Fill the cost inputs with the selected symbol's defaults (unless the user has edited them). */
+function _btSyncCostDefaults(force = false) {
+  const sym = (document.getElementById("btSymbolSelect") || {}).value;
+  const d = getDefaultBacktestCosts(sym);
+  const set = (id, v) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (force || !el.dataset.userEdited) { el.value = String(v); delete el.dataset.userEdited; }
+  };
+  set("btSpreadPct", d.spreadPct);
+  set("btSlippagePct", d.slippagePct);
+  set("btCommission", d.commissionPerLot);
+}
+
+/** Costs config from the panel: null when disabled, otherwise explicit numbers (NaN → symbol default). */
+function _btReadCostsFromUI() {
+  const enabled = document.getElementById("btCostsEnabled");
+  if (enabled && !enabled.checked) return null;
+  const num = id => { const el = document.getElementById(id); const v = el ? parseFloat(el.value) : NaN; return Number.isFinite(v) && v >= 0 ? v : undefined; };
+  return { spreadPct: num("btSpreadPct"), slippagePct: num("btSlippagePct"), commissionPerLot: num("btCommission") };
+}
+
+function _btSetProgress(done, total) {
+  const bar = document.getElementById("btProgress");
+  if (!bar) return;
+  if (!Number.isFinite(done) || !Number.isFinite(total) || total <= 0) { bar.style.display = "none"; bar.value = 0; return; }
+  bar.style.display = "";
+  bar.value = Math.max(0, Math.min(100, (done / total) * 100));
 }
 
 /** Render the "recommended strategy" banner under the status line once a report exists. */
@@ -30439,9 +31055,18 @@ function _btRenderRecommendation(report) {
   const scopeNote = rec.symbol && String(rec.symbol).startsWith("ALL") ? ` across ${rec.symbol}` : (rec.symbol ? ` on ${rec.symbol}` : "");
   const runnerUpNote = rec.runnerUp ? ` (runner-up: ${rec.runnerUp})` : "";
   const modeNote = rec.mode === "opposite" ? " — turn <b>Opposite Mode ON</b> for this strategy" : " — <b>Normal mode</b> (Opposite OFF)";
+  const oosNote = rec.oos ? ` Out-of-sample: ${_btNum(rec.oos.outSample.netProfit, 2)} over ${rec.oos.outSample.totalTrades} unseen trades (${rec.oos.verdict}).` : "";
+  const costNote = Number.isFinite(rec.totalCost) && rec.totalCost > 0 ? ` After ${_btNum(rec.totalCost, 2)} in modelled execution costs.` : "";
+  const rWarn = Number.isFinite(rec.expectancyR) && rec.expectancyR <= 0
+    ? ` <span class="bt-warn">⚠ Expectancy per unit of risk is ${_btNum(rec.expectancyR, 2)}R — the profit depends on fixed-lot sizing favouring wide-stop trades. Re-run with Risk % sizing before trusting it.</span>`
+    : "";
+  const ambWarn = Number.isFinite(rec.ambiguousPct) && rec.ambiguousPct > 25
+    ? ` <span class="bt-warn">⚠ ${_btNum(rec.ambiguousPct, 0)}% of trades hit SL and TP in the same candle — results are sensitive to the tie rule; use a lower timeframe or tick data to confirm.</span>`
+    : "";
   el.innerHTML = `⭐ <b>Recommended: ${rec.strategy}</b>${scopeNote}${modeNote} — ` +
     `${_btNum(rec.winRate, 1)}% win rate, ${_btNum(rec.profitPct, 2)}% profit, ` +
-    `PF ${_btPF(rec.profitFactor)}, ${_btNum(rec.drawdown, 2)}% max drawdown over ${rec.trades} trades.${runnerUpNote}`;
+    `PF ${_btPF(rec.profitFactor)}, ${_btNum(rec.drawdown, 2)}% max drawdown over ${rec.trades} trades.${costNote}${oosNote}${runnerUpNote}${rWarn}${ambWarn}` +
+    ` <span class="hint">Historical simulation — not a guarantee of live results.</span>`;
 }
 
 function _btDownload(filename, text, mime) {
@@ -30517,11 +31142,17 @@ async function runStrategyBacktestFromUI() {
     lotSize: parseFloat(val("btLotSize")),
     riskPercent: parseFloat(val("btRiskPercent")),
     oppositeMode: _btNormalizeOppositeMode(val("btOppositeMode")),
-    onStatus: _btSetStatus
+    costs: _btReadCostsFromUI(),
+    tieRule: val("btTieRule") || getSlTpTieRule(),
+    oosSplitPct: Math.max(0, Math.min(90, parseFloat(val("btOosSplit")) || 0)),
+    onStatus: _btSetStatus,
+    onProgress: _btSetProgress
   };
 
   if (runBtn)  runBtn.disabled = true;
   if (stopBtn) stopBtn.disabled = false;
+  _btSelectedResultIdx = null;
+  _btSetProgress(0, 1);
   try {
     const report = await runStrategyBacktest(cfg);
     _btRenderResults(report);
@@ -30539,6 +31170,7 @@ async function runStrategyBacktestFromUI() {
   } catch (e) {
     _btSetStatus(`Error: ${e.message}`);
   } finally {
+    _btSetProgress(NaN, NaN);
     if (runBtn)  runBtn.disabled = false;
     if (stopBtn) stopBtn.disabled = true;
   }
@@ -30560,8 +31192,35 @@ function initStrategyBacktestControls() {
     if (!csv) { _btSetStatus("Run a backtest first."); return; }
     _btDownload(`${_btExportBaseName(lastBacktestReport)}.csv`, csv, "text/csv");
   });
-  on("btSymbolSelect", "change", _btSyncScopeLabel);
+  on("btExportTradesBtn", "click", () => {
+    const csv = exportBacktestTradesCSV();
+    if (!csv) { _btSetStatus("Run a backtest with at least one trade first."); return; }
+    _btDownload(`${_btExportBaseName(lastBacktestReport)}-trades.csv`, csv, "text/csv");
+  });
+  on("btSymbolSelect", "change", () => { _btSyncScopeLabel(); _btSyncCostDefaults(false); });
   on("btSymbolScope", "change", _btAutoSwitchSizingForScope);
+  for (const id of ["btSpreadPct", "btSlippagePct", "btCommission"]) {
+    on(id, "input", e => { e.target.dataset.userEdited = "1"; });
+  }
+  on("btCostsResetBtn", "click", () => { _btSyncCostDefaults(true); _btSetStatus("Execution costs reset to the symbol's approximate defaults."); });
+  const tieSel = document.getElementById("btTieRule");
+  if (tieSel) {
+    tieSel.value = getSlTpTieRule();
+    tieSel.addEventListener("change", () => {
+      setSlTpTieRule(tieSel.value);
+      if (typeof saveSettings === "function") saveSettings();
+      _btSetStatus(`Same-candle SL/TP rule set to "${getSlTpTieRule()}" — applies to live grading and future backtests.`);
+    });
+  }
+  _btSyncCostDefaults(false);
+  const rerender = () => { const rep = lastBacktestReport; if (rep && rep.results && rep.results[_btSelectedResultIdx]) _btRenderTrades(rep.results[_btSelectedResultIdx]); };
+  on("btTradeResultFilter", "change", rerender);
+  on("btTradeDirFilter", "change", rerender);
+  on("btTradeAmbiguousOnly", "change", rerender);
+  if (typeof window !== "undefined") window.addEventListener("resize", () => {
+    const rep = lastBacktestReport;
+    if (rep && rep.results && rep.results[_btSelectedResultIdx]) _btRenderEquity(rep.results[_btSelectedResultIdx]);
+  });
   const symSel = document.getElementById("symbolSelect");
   if (symSel) symSel.addEventListener("change", () => {
     const btSym = document.getElementById("btSymbolSelect");

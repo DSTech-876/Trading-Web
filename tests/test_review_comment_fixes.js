@@ -1999,6 +1999,7 @@ test('processAdaptiveResolvedSignals skips unscoped outcomes instead of restampi
     stampSignalLifecycle: () => { throw new Error('should not stamp unscoped signals'); },
     syncAdaptiveProfileToDb: () => { throw new Error('should not sync unscoped signals'); },
     persistAdaptiveRuntime: () => { throw new Error('should not persist unscoped signals'); },
+    getEffectiveSignalResult: (s) => s.result,
     Array
   };
   vm.createContext(context);

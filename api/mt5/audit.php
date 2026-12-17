@@ -116,6 +116,8 @@ foreach ($orders as $orderId => $o) {
         'digits' => $o['digits'] ?? null,
         'attempts' => (int) ($o['attempts'] ?? 0),
         'broker_ticket' => $o['brokerTicket'] ?? null,
+        'filled_price' => $o['filledPrice'] ?? null,
+        'outcome' => is_array($o['outcome'] ?? null) ? $o['outcome'] : null,
         'message' => $o['message'] ?? null,
         'created_time' => $iso($o['createdAt'] ?? null),
         'updated_time' => $iso($o['updatedAt'] ?? null),
@@ -281,6 +283,10 @@ foreach ($orderRows as $r) {
         'executed' => in_array('ORDER_EXECUTED', $seen, true) || $r['status'] === 'FILLED',
         'failed' => in_array('ORDER_FAILED', $seen, true) || $r['status'] === 'REJECTED',
         'broker_ticket' => $r['broker_ticket'],
+        'filled_price' => $r['filled_price'] ?? null,
+        'closed' => in_array('ORDER_CLOSED', $seen, true) || isset($r['outcome']['closePrice']),
+        // Realised broker result (close price / profit / slippage / partial fill) reported by the EA on position close.
+        'outcome' => $r['outcome'] ?? null,
         // The EA reports the MT5 retcode + description in the status message.
         'broker_message' => $r['message'],
         'attempts' => $r['attempts'],

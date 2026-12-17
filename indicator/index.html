@@ -1437,17 +1437,65 @@
                 </select>
               </label>
 
+              <details class="bt-advanced" id="btRealismBlock" open>
+                <summary>🎯 Realism &amp; Robustness</summary>
+                <p class="hint">Execution costs are deducted from every simulated trade (half the spread on entry and exit, slippage on each fill, commission per lot). Defaults are <strong>approximate per-market estimates</strong> — replace them with the spread/commission your broker actually quotes.</p>
+                <div class="bt-grid bt-grid-3">
+                  <div>
+                    <label for="btSpreadPct" class="spaced-label">Spread (% of price)</label>
+                    <input type="number" id="btSpreadPct" min="0" step="0.001" />
+                  </div>
+                  <div>
+                    <label for="btSlippagePct" class="spaced-label">Slippage / fill (% of price)</label>
+                    <input type="number" id="btSlippagePct" min="0" step="0.001" />
+                  </div>
+                  <div>
+                    <label for="btCommission" class="spaced-label">Commission / lot (round-trip)</label>
+                    <input type="number" id="btCommission" min="0" step="0.01" value="0" />
+                  </div>
+                </div>
+                <div class="backtest-controls">
+                  <label class="bt-inline-check"><input type="checkbox" id="btCostsEnabled" checked /> Apply execution costs</label>
+                  <button type="button" id="btCostsResetBtn" class="btn-secondary btn-small">↺ Symbol defaults</button>
+                </div>
+                <div class="bt-grid">
+                  <div>
+                    <label for="btTieRule" class="spaced-label">Same-candle SL &amp; TP rule</label>
+                    <select id="btTieRule" title="When one candle's range touches both the stop and the target, OHLC data cannot tell which was hit first. Conservative counts it as a loss; Optimistic assumes the nearer level was hit first. Applies to live grading too and is saved with your settings.">
+                      <option value="conservative">Conservative — assume stop hit first (recommended)</option>
+                      <option value="optimistic">Optimistic — nearer level hit first</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="btOosSplit" class="spaced-label">Out-of-sample holdout (%)</label>
+                    <input type="number" id="btOosSplit" min="0" max="90" step="5" value="30" title="The last N% of the date range is held out. A strategy is only recommended when it is also profitable on the data it was not tuned on." />
+                  </div>
+                </div>
+              </details>
+
               <div class="backtest-controls">
                 <button type="button" id="btRunBtn" class="btn-primary">▶ Run Backtest</button>
                 <button type="button" id="btStopBtn" class="btn-secondary" disabled>⏹ Stop</button>
                 <button type="button" id="btExportJsonBtn" class="btn-secondary">⬇ JSON</button>
-                <button type="button" id="btExportCsvBtn" class="btn-secondary">⬇ CSV</button>
+                <button type="button" id="btExportCsvBtn" class="btn-secondary">⬇ Summary CSV</button>
+                <button type="button" id="btExportTradesBtn" class="btn-secondary">⬇ Trades CSV</button>
               </div>
+              <progress id="btProgress" class="backtest-progress" max="100" value="0" style="display:none;"></progress>
               <div id="btStatus" class="backtest-status" role="status" aria-live="polite">Idle</div>
               <div id="btRecommendation" class="backtest-recommendation" style="display:none;"></div>
 
+              <div id="btSummary" class="bt-kpis" style="display:none;"></div>
+
+              <div id="btEquityWrap" class="bt-chart-wrap" style="display:none;">
+                <div class="bt-chart-head">
+                  <span id="btEquityTitle">Equity curve</span>
+                  <span class="hint" id="btEquityHint">Click a result row to inspect it</span>
+                </div>
+                <canvas id="btEquityCanvas" height="180" aria-label="Backtest equity curve"></canvas>
+              </div>
+
               <div id="btResults" class="bt-results" style="display:none;">
-                <table class="bt-table">
+                <table class="bt-table bt-table-clickable">
                   <thead id="btResultsHead">
                     <tr>
                       <th>Symbol</th><th>Strategy</th><th>Trades</th><th>Win Rate</th><th>Profit</th>
@@ -1456,6 +1504,39 @@
                   </thead>
                   <tbody id="btResultsBody"></tbody>
                 </table>
+              </div>
+
+              <div id="btTradesWrap" class="bt-trades" style="display:none;">
+                <div class="bt-chart-head">
+                  <span id="btTradesTitle">Trades</span>
+                  <div class="bt-trade-filters">
+                    <select id="btTradeResultFilter" aria-label="Filter by result">
+                      <option value="">All results</option>
+                      <option value="WIN">Wins</option>
+                      <option value="LOSS">Losses</option>
+                      <option value="BREAKEVEN">Break-even</option>
+                      <option value="EXPIRED">Expired</option>
+                    </select>
+                    <select id="btTradeDirFilter" aria-label="Filter by direction">
+                      <option value="">Both directions</option>
+                      <option value="BULL">Buys</option>
+                      <option value="BEAR">Sells</option>
+                    </select>
+                    <label class="bt-inline-check"><input type="checkbox" id="btTradeAmbiguousOnly" /> Ambiguous only</label>
+                  </div>
+                </div>
+                <div class="bt-results">
+                  <table class="bt-table">
+                    <thead>
+                      <tr>
+                        <th>#</th><th>Entry time</th><th>Dir</th><th>Result</th><th>Entry</th><th>SL</th><th>TP</th>
+                        <th>Exit</th><th>R</th><th>Gross</th><th>Cost</th><th>Net</th><th>Balance</th><th>Flags</th>
+                      </tr>
+                    </thead>
+                    <tbody id="btTradesBody"></tbody>
+                  </table>
+                </div>
+                <div class="hint" id="btTradesFooter"></div>
               </div>
             </div>
           </section>
@@ -2629,8 +2710,16 @@
 <script>
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./service-worker.js").then((reg) => {
+    navigator.serviceWorker.register("./service-worker.js", { updateViaCache: "none" }).then((reg) => {
       console.log("IT Guru SW registered, scope:", reg.scope);
+      /* Pick up a new service worker (and therefore new app code) on every load. */
+      reg.update().catch(() => {});
+      let reloaded = false;
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (reloaded) return;
+        reloaded = true;
+        if (typeof showToast === "function") showToast("Update installed", "A new version of the indicator was loaded.", "info", 4000);
+      });
     }).catch((err) => {
       console.info("SW registration skipped:", err.message);
     });

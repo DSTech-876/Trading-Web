@@ -40,6 +40,16 @@ class TradeOutcomeService {
     }
 
     /**
+     * True while the indicator is replaying historical candles (backtest /
+     * catch-up). Replay outcomes are simulations: they must never be written
+     * to the trade_outcomes table, pushed to Telegram, or persisted to
+     * localStorage, otherwise backtests silently pollute live statistics.
+     */
+    _isReplay() {
+        return typeof _historicalProcessing !== 'undefined' && _historicalProcessing === true;
+    }
+
+    /**
      * Build a human-readable description of a failed fetch response.
      * `response.statusText` is frequently blank (e.g. HTTP/2 responses), so
      * fall back to the JSON/text error body and the numeric status code.
@@ -109,15 +119,15 @@ class TradeOutcomeService {
         });
 
         // Persist to localStorage
-        this._persistToLocalStorage(trade);
+        if (!this._isReplay()) this._persistToLocalStorage(trade);
 
         // Log to database
-        if (dbLog && this.autoLogToDatabase) {
+        if (dbLog && this.autoLogToDatabase && !this._isReplay()) {
             await this._logOutcomeToDatabase(trade);
         }
 
         // Send Telegram notification
-        if (telegramSend && typeof sendStrategyOutcomeTelegram === 'function') {
+        if (telegramSend && !this._isReplay() && typeof sendStrategyOutcomeTelegram === 'function') {
             trade._stratOutcomeSent = false; // Reset to allow send
             await this._sendOutcomeNotification(trade, 'TRADE_WIN');
         }
@@ -158,15 +168,15 @@ class TradeOutcomeService {
         });
 
         // Persist to localStorage
-        this._persistToLocalStorage(trade);
+        if (!this._isReplay()) this._persistToLocalStorage(trade);
 
         // Log to database
-        if (dbLog && this.autoLogToDatabase) {
+        if (dbLog && this.autoLogToDatabase && !this._isReplay()) {
             await this._logOutcomeToDatabase(trade);
         }
 
         // Send Telegram notification
-        if (telegramSend && typeof sendStrategyOutcomeTelegram === 'function') {
+        if (telegramSend && !this._isReplay() && typeof sendStrategyOutcomeTelegram === 'function') {
             trade._stratOutcomeSent = false; // Reset to allow send
             await this._sendOutcomeNotification(trade, 'TRADE_LOSS');
         }
@@ -207,15 +217,15 @@ class TradeOutcomeService {
         });
 
         // Persist to localStorage
-        this._persistToLocalStorage(trade);
+        if (!this._isReplay()) this._persistToLocalStorage(trade);
 
         // Log to database
-        if (dbLog && this.autoLogToDatabase) {
+        if (dbLog && this.autoLogToDatabase && !this._isReplay()) {
             await this._logOutcomeToDatabase(trade);
         }
 
         // Send Telegram notification
-        if (telegramSend && typeof sendStrategyOutcomeTelegram === 'function') {
+        if (telegramSend && !this._isReplay() && typeof sendStrategyOutcomeTelegram === 'function') {
             trade._stratOutcomeSent = false;
             await this._sendOutcomeNotification(trade, 'TRADE_BREAKEVEN');
         }
@@ -255,15 +265,15 @@ class TradeOutcomeService {
         });
 
         // Persist to localStorage
-        this._persistToLocalStorage(trade);
+        if (!this._isReplay()) this._persistToLocalStorage(trade);
 
         // Log to database
-        if (dbLog && this.autoLogToDatabase) {
+        if (dbLog && this.autoLogToDatabase && !this._isReplay()) {
             await this._logOutcomeToDatabase(trade);
         }
 
         // Send Telegram notification
-        if (telegramSend && typeof sendStrategyOutcomeTelegram === 'function') {
+        if (telegramSend && !this._isReplay() && typeof sendStrategyOutcomeTelegram === 'function') {
             trade._stratOutcomeSent = false;
             await this._sendOutcomeNotification(trade, 'TRADE_EXPIRED');
         }
@@ -298,15 +308,15 @@ class TradeOutcomeService {
         trade.partialTpHit = true;
 
         // Persist to localStorage
-        this._persistToLocalStorage(trade);
+        if (!this._isReplay()) this._persistToLocalStorage(trade);
 
         // Log to database
-        if (dbLog && this.autoLogToDatabase) {
+        if (dbLog && this.autoLogToDatabase && !this._isReplay()) {
             await this._updatePartialTPInDatabase(trade, index, partialLevel);
         }
 
         // Send Telegram notification
-        if (telegramSend && typeof sendPartialTpTelegram === 'function') {
+        if (telegramSend && !this._isReplay() && typeof sendPartialTpTelegram === 'function') {
             await sendPartialTpTelegram(trade, partialLevel);
             await this._recordNotificationSent(tradeId, notifType, 'PARTIAL_TP_ALERT');
         } else {
@@ -460,7 +470,7 @@ class TradeOutcomeService {
     }
 
     async syncTradeAnalytics(trade) {
-        if (!trade || !this.autoLogToDatabase) return false;
+        if (!trade || !this.autoLogToDatabase || this._isReplay()) return false;
         await this._logOutcomeToDatabase(trade);
         return true;
     }
@@ -576,6 +586,7 @@ class TradeOutcomeService {
      * Internal logging with level control.
      */
     _log(level, message) {
+        if (this._isReplay() && level !== 'ERROR') return;   /* keep backtests quiet */
         const levels = { 'ERROR': 0, 'WARN': 1, 'INFO': 2, 'DEBUG': 3 };
         const currentLevel = levels[this.logLevel] || 2;
         const msgLevel = levels[level] || 2;
