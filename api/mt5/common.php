@@ -41,7 +41,14 @@ const MT5_DUPLICATE_SIGNAL_WINDOW_SECS = 300;
 
 function mt5StoragePath(): string
 {
-    return rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR)
+    // MT5_STATE_DIR lets deployments keep the bridge queue on persistent
+    // storage (sys_get_temp_dir() may be wiped on reboot / by tmp cleaners,
+    // which silently drops every queued order and the audit ledger).
+    $dir = trim((string) (getenv('MT5_STATE_DIR') ?: ''));
+    if ($dir === '' || !is_dir($dir) || !is_writable($dir)) {
+        $dir = sys_get_temp_dir();
+    }
+    return rtrim($dir, DIRECTORY_SEPARATOR)
         . DIRECTORY_SEPARATOR
         . 'itguru_mt5_bridge_' . sha1(__DIR__) . '.json';
 }
@@ -951,7 +958,139 @@ const MT5_LIFECYCLE_EVENTS = [
     'ORDER_SEND_ATTEMPT',
     'ORDER_EXECUTED',
     'ORDER_FAILED',
+    'ORDER_CLOSED',
 ];
+
+/** Optional broker-outcome fields the EA may attach to a status callback. */
+const MT5_OUTCOME_NUMERIC_FIELDS = [
+    'filledVolume', 'requestedVolume', 'slippagePoints', 'closePrice', 'profit', 'swap', 'commission', 'closedAt', 'positionId',
+];
+
+/**
+ * Pulls the optional execution/outcome fields out of a raw status update.
+ *
+ * @param array<string,mixed> $u
+ * @return array<string,float|bool|string>
+ */
+function mt5ExtractOutcomeFields(array $u): array
+{
+    $out = [];
+    foreach (MT5_OUTCOME_NUMERIC_FIELDS as $k) {
+        if (isset($u[$k]) && is_numeric($u[$k])) {
+            $out[$k] = (float) $u[$k];
+        }
+    }
+    if (array_key_exists('partial', $u)) {
+        $out['partial'] = filter_var($u['partial'], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? false;
+    }
+    if (isset($u['closeReason']) && is_string($u['closeReason']) && $u['closeReason'] !== '') {
+        $out['closeReason'] = substr(preg_replace('/[^A-Za-z0-9_ .:-]/', '', $u['closeReason']) ?? '', 0, 40);
+    }
+    return $out;
+}
+
+/**
+ * Applies one EA status callback to an order already looked up in $state.
+ * Returns the applied transition, or null when the update was a no-op or was
+ * refused by the lifecycle-revert guard (in which case $ignoredReason is set).
+ *
+ * Rules:
+ *  - FINAL statuses (FILLED/REJECTED/CANCELLED/EXPIRED) are permanent; a
+ *    different later status is ignored so a stale/out-of-order callback can
+ *    never resurrect or rewrite an order.
+ *  - A FILLED->FILLED callback is accepted as an *outcome* update: it may add
+ *    the broker close price / realised profit / slippage / partial-fill facts
+ *    without changing status, and records ORDER_CLOSED once a closePrice is
+ *    supplied. This is what lets every signal be traced through to its real
+ *    broker result.
+ *
+ * @param array<string,mixed> $state
+ * @param array<string,mixed> $order
+ * @param array<string,mixed> $u  normalized update (orderId,status,brokerTicket,message,filledPrice,terminal,outcome)
+ * @return array<string,mixed>|null
+ */
+function mt5ApplyOrderStatusUpdate(array &$state, array &$order, array $u, int $now, ?string &$ignoredReason = null): ?array
+{
+    $ignoredReason = null;
+    $fromStatus = (string) ($order['status'] ?? 'UNKNOWN');
+    $outcome = is_array($u['outcome'] ?? null) ? $u['outcome'] : [];
+
+    if (in_array($fromStatus, MT5_FINAL_STATUS, true)) {
+        if ($u['status'] !== $fromStatus) {
+            $ignoredReason = 'order already finalized; status update ignored to prevent lifecycle revert';
+            return null;
+        }
+        if ($fromStatus !== 'FILLED' || $outcome === []) {
+            return null; // idempotent resync of a known terminal status
+        }
+    }
+
+    $statusChanged = $order['status'] !== $u['status'];
+    $order['status'] = $u['status'];
+    // The ticket recorded at fill time is authoritative; a later outcome-only
+    // callback must not replace it (e.g. with a netting position id).
+    if ($u['brokerTicket'] !== null && $u['brokerTicket'] !== ''
+        && ($statusChanged || (string) ($order['brokerTicket'] ?? '') === '')) {
+        $order['brokerTicket'] = $u['brokerTicket'];
+    }
+    if ($u['message'] !== null && $statusChanged) {
+        $order['message'] = $u['message'];
+    }
+    if ($u['filledPrice'] !== null && $u['filledPrice'] > 0) {
+        $order['filledPrice'] = $u['filledPrice'];
+    }
+    if (isset($u['terminal']) && $u['terminal'] !== '') {
+        $order['lastStatusTerminal'] = $u['terminal'];
+    }
+    $closedNow = false;
+    if ($outcome !== []) {
+        $prev = is_array($order['outcome'] ?? null) ? $order['outcome'] : [];
+        $closedNow = isset($outcome['closePrice']) && !isset($prev['closePrice']);
+        $order['outcome'] = $outcome + $prev;
+        if (isset($outcome['closePrice'])) {
+            $order['outcome']['closedAt'] = $outcome['closedAt'] ?? $prev['closedAt'] ?? $now;
+        }
+    }
+    $order['updatedAt'] = $now;
+    if (!isset($order['history']) || !is_array($order['history'])) $order['history'] = [];
+    $order['history'][] = [
+        'status' => $u['status'],
+        'ts' => $now,
+        'message' => $u['message'] ?? null,
+    ] + ($outcome !== [] ? ['outcome' => $outcome] : []);
+
+    $ledgerEvent = null;
+    if ($statusChanged) {
+        $ledgerEvent = match ($u['status']) {
+            'RECEIVED' => 'ORDER_RECEIVED',
+            'FILLED' => 'ORDER_EXECUTED',
+            'REJECTED', 'CANCELLED', 'EXPIRED' => 'ORDER_FAILED',
+            default => null,
+        };
+    } elseif ($closedNow) {
+        $ledgerEvent = 'ORDER_CLOSED';
+    }
+    if ($ledgerEvent !== null) {
+        mt5RecordEvent($state, $ledgerEvent, [
+            'signalId' => ($order['signalId'] ?? '') !== '' ? $order['signalId'] : null,
+            'orderId' => $u['orderId'],
+            'symbol' => $order['symbol'] ?? null,
+            'terminal' => $u['terminal'] ?? null,
+            'status' => $u['status'],
+            'brokerTicket' => $order['brokerTicket'] ?? null,
+            'reason' => $u['message'],
+        ] + ($ledgerEvent === 'ORDER_CLOSED' ? ['outcome' => $order['outcome']] : []), $now);
+    }
+
+    return [
+        'orderId' => $u['orderId'],
+        'terminal' => $u['terminal'] ?? null,
+        'symbol' => $order['symbol'] ?? null,
+        'brokerSymbolHint' => $order['brokerSymbolHint'] ?? null,
+        'from' => $fromStatus,
+        'to' => $u['status'],
+    ] + ($closedNow ? ['closed' => true] : []);
+}
 
 /**
  * Signal ids are used as array keys in the state file and echoed back in

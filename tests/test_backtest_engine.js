@@ -44,7 +44,8 @@ const EXPORTED = [
   '_btRestoreStrategyState', '_btNum', '_btPF',
   'getMarketType', 'getMarketTypeLabel', 'getBacktestSymbolUniverse',
   'resolveBacktestSymbols', '_btAggregateStrategyResults',
-  '_btMirrorBothHit', '_btMirrorOppositeTrade'
+  '_btMirrorBothHit', '_btMirrorOppositeTrade',
+  'getSlTpTieRule', 'setSlTpTieRule', 'resolveAmbiguousBothHit', '_btOosLabel'
 ];
 
 function loadEngine() {
@@ -52,13 +53,15 @@ function loadEngine() {
     'const BACKTEST_STRATEGY_REGISTRY = new Map();',
     'const _BT_NOOP = () => {};',
     'const BT_TERMINAL_RESULTS = ["WIN", "LOSS", "BREAKEVEN", "EXPIRED"];',
-    'const BACKTEST_REPORT_COLUMNS = ["Symbol","Strategy","Trades","Win Rate","Profit","Profit %","Drawdown","Profit Factor"];',
+    'const BACKTEST_REPORT_COLUMNS = ["Symbol","Strategy","Trades","Win Rate","Profit","Profit %","Drawdown","Profit Factor","Expectancy (R)","Costs","Ambiguous","OOS"];',
     'const MARKET_TYPE_LABELS = { step: "Step indices", volatility: "Volatility indices", boom: "Boom indices" };',
     'let _multiPanelProcessing = null;',
     'const UI = {};',
     'const document = null;',
     'function migrateSymbol(s) { return String(s || "").trim(); }',
     'let lastBacktestReport = null;',
+    'const SL_TP_TIE_RULES = ["conservative", "optimistic"];',
+    'let slTpTieRule = "conservative";',
     'const SYMBOL_SPECS = { R_100: { type: "synthetic", contractSize: 1 }, frxEURUSD: { type: "forex", contractSize: 100000 } };',
     'const STRATEGY_DISPLAY_LABELS = { demo_strat: "Demo Strategy" };',
     'const STRATEGY_TYPE_TO_OPPOSITE_KEY = { demo_strat: "demoStrat" };',
@@ -246,7 +249,8 @@ test('report output is limited to the required columns', () => {
   assert.equal(Object.keys(rows[0]).join(','), Array.from(api.BACKTEST_REPORT_COLUMNS).join(','));
   assert.deepEqual(Object.assign({}, rows[0]), {
     Symbol: 'R_100', Strategy: 'Demo Strategy', Trades: 1, 'Win Rate': '100.0%',
-    Profit: '20.00', 'Profit %': '2.00%', Drawdown: '0.00%', 'Profit Factor': '∞'
+    Profit: '20.00', 'Profit %': '2.00%', Drawdown: '0.00%', 'Profit Factor': '∞',
+    'Expectancy (R)': '2.00', Costs: '0.00', Ambiguous: '0%', OOS: '--'
   });
 
   const text = api.formatBacktestReport(report);
@@ -317,11 +321,18 @@ test('opposite mode expires when neither mirrored level is reached by the end of
   assert.equal(mirrored.exitEpoch, 200);
 });
 
-test('opposite mode both-hit tie-break favors the closer level, matching resolveScalpBothHit', () => {
+test('opposite mode both-hit tie-break follows the shared SL/TP tie rule', () => {
   const api = loadEngine();
-  assert.equal(api._btMirrorBothHit(5, 5), 'WIN', '1:1 risk/reward resolves WIN on tie');
-  assert.equal(api._btMirrorBothHit(10, 5), 'WIN', 'closer TP (smaller reward distance) resolves WIN');
-  assert.equal(api._btMirrorBothHit(5, 10), 'LOSS', 'closer SL (smaller risk distance) resolves LOSS');
+  assert.equal(api.getSlTpTieRule(), 'conservative', 'conservative (stop first) is the default');
+  assert.equal(api._btMirrorBothHit(5, 5), 'LOSS', 'conservative: 1:1 tie resolves LOSS');
+  assert.equal(api._btMirrorBothHit(10, 5), 'LOSS', 'conservative: even a closer TP resolves LOSS');
+  assert.equal(api._btMirrorBothHit(5, 10), 'LOSS');
+
+  api.setSlTpTieRule('optimistic');
+  assert.equal(api._btMirrorBothHit(5, 5), 'WIN', 'optimistic (legacy): 1:1 tie resolves WIN');
+  assert.equal(api._btMirrorBothHit(10, 5), 'WIN', 'optimistic: closer TP resolves WIN');
+  assert.equal(api._btMirrorBothHit(5, 10), 'LOSS', 'optimistic: closer SL resolves LOSS');
+  assert.equal(api.setSlTpTieRule('garbage'), 'conservative', 'unknown rule falls back to conservative');
 });
 
 test('a symbol scope expands to the whole instrument family', () => {

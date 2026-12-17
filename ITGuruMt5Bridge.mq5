@@ -38,6 +38,8 @@ input bool   InpAllowHedging     = false; // false = reject new signal that conf
 input double InpMaxSpreadPoints  = 30;    // reject if current spread exceeds this many points
 input int    InpMaxSlippagePoints= 20;    // deviation passed to OrderSend
 input int    InpMaxSignalAgeSecs = 90;    // reject signals older than this (staleness protection)
+input double InpMaxEntryDriftPct = 0.15;   // market orders: skip if live price has drifted more than this % from the signal's entry (0 = off)
+input bool   InpReportClosedOutcomes = true; // push realised profit/close price back to the server when a bridge position closes
 input double InpMarginBufferPct  = 20.0;  // require this % extra free margin above computed requirement
 input double InpDailyLossLimitPct= 80.0;   // halt new trades if daily realized loss exceeds this % of day-start equity
 input bool   InpUseSessionFilter = false; // restrict trading to a server-time hour window
@@ -741,7 +743,7 @@ int ParseOrders(string json, BridgeOrder &out[])
 
 //=========================== Status callback =================================
 
-void PostStatus(string orderId, string status, string brokerTicket, string message, double filledPrice=0.0, int digits=-1)
+void PostStatus(string orderId, string status, string brokerTicket, string message, double filledPrice=0.0, int digits=-1, string extraJson="")
 {
    int fmtDigits = (digits>=0) ? digits : _Digits;
    string base = TrimSlash(InpBaseUrl);
@@ -757,6 +759,7 @@ void PostStatus(string orderId, string status, string brokerTicket, string messa
       "\"brokerTicket\":\""+JsonEscape(brokerTicket)+"\","
       "\"message\":\""+JsonEscape(message)+"\","
       "\"terminal\":\""+JsonEscape(InpTerminalId)+"\","
+      + (StringLen(extraJson)>0 ? extraJson+"," : "") +
       "\"filledPrice\":"+DoubleToString(filledPrice,fmtDigits)+"}";
 
    // Diagnostics requirement: always log the outgoing request metadata (never the body, which carries the bridge key) for a
@@ -1064,6 +1067,24 @@ bool ValidateSession(string &reason)
       ok = (h >= InpSessionStartHour || h <= InpSessionEndHour);
    if(!ok) reason = "Outside configured trading session (hour="+(string)h+" GMT)";
    return ok;
+}
+
+// A market signal carries the price the strategy saw at decision time. If the
+// live quote has moved far from it the trade no longer has the planned
+// risk/reward (the SL/TP are anchored to the signal entry) and the backtest
+// assumption of "fill ~ signal entry" is violated — skip rather than chase.
+bool ValidateEntryDrift(const BridgeOrder &o, double execPrice, string &reason)
+{
+   if(InpMaxEntryDriftPct<=0 || o.entry<=0 || execPrice<=0) return true;
+   double driftPct = MathAbs(execPrice - o.entry) / o.entry * 100.0;
+   if(driftPct > InpMaxEntryDriftPct)
+   {
+      int d = (int)SymbolInfoInteger(o.symbol, SYMBOL_DIGITS);
+      reason = "Entry drift "+DoubleToString(driftPct,3)+"% > "+DoubleToString(InpMaxEntryDriftPct,3)+
+               "% (signal entry="+DoubleToString(o.entry,d)+" live="+DoubleToString(execPrice,d)+")";
+      return false;
+   }
+   return true;
 }
 
 bool ValidateNotStale(const BridgeOrder &o, string &reason)
@@ -1644,6 +1665,15 @@ bool SendTrade(BridgeOrder &o)
    bool isMarket = (o.orderType=="BUY_MARKET" || o.orderType=="SELL_MARKET");
    double execPrice = isMarket ? (o.side=="BUY" ? tick.ask : tick.bid) : o.entry;
 
+   if(isMarket && !ValidateEntryDrift(o, execPrice, reason))
+   {
+      g_statSignalsRejected++;
+      LogEvent("WARN","VALIDATION_FAIL",o.orderId,reason);
+      PostStatus(o.orderId,"EXPIRED","", reason, 0.0);
+      MarkProcessed(o.orderId, "EXPIRED", "");
+      return false;
+   }
+
    if(!ValidateStopLevels(o.symbol, execPrice, o.sl, o.tp, o.side, reason))
    {
       g_statSignalsRejected++;
@@ -1767,9 +1797,17 @@ bool SendTrade(BridgeOrder &o)
    else
    {
       int filledDigits = (int)SymbolInfoInteger(o.symbol, SYMBOL_DIGITS);
+      double pt = SymbolInfoDouble(o.symbol, SYMBOL_POINT);
+      double slipPts = (pt>0 && res.price>0 && execPrice>0) ? MathAbs(res.price-execPrice)/pt : 0.0;
+      bool partial = (res.retcode==TRADE_RETCODE_DONE_PARTIAL) || (res.volume>0 && res.volume < lot - 1e-9);
+      string fillNote = (partial ? "PARTIAL FILL "+DoubleToString(res.volume,2)+"/"+DoubleToString(lot,2)+" lots. " : "Executed. ")
+                        + confirmNote + " slippage="+DoubleToString(slipPts,1)+"pts";
       g_statSignalsFilled++;
-      LogEvent("INFO","ORDER_FILLED",o.orderId,"ticket="+ticket+" price="+DoubleToString(res.price,filledDigits));
-      PostStatus(o.orderId,"FILLED",ticket,"Executed. "+confirmNote,res.price,filledDigits);
+      LogEvent(partial?"WARN":"INFO","ORDER_FILLED",o.orderId,"ticket="+ticket+" price="+DoubleToString(res.price,filledDigits)+
+               " volume="+DoubleToString(res.volume,2)+"/"+DoubleToString(lot,2)+" slippagePts="+DoubleToString(slipPts,1));
+      string extra = "\"filledVolume\":"+DoubleToString(res.volume,2)+",\"requestedVolume\":"+DoubleToString(lot,2)+
+                     ",\"slippagePoints\":"+DoubleToString(slipPts,1)+",\"partial\":"+(partial?"true":"false");
+      PostStatus(o.orderId,"FILLED",ticket,fillNote,res.price,filledDigits,extra);
       MarkProcessed(o.orderId, "FILLED", ticket, res.price, filledDigits);
    }
 
@@ -1922,6 +1960,70 @@ void UpdateDashboard()
 // OnTradeTransaction closes that gap by watching for deals/order-history entries
 // tied to pending order types (identified via the order comment == orderId) and
 // pushing the final status to the backend so monitoring/order status stays accurate.
+// Closes the traceability loop: when a position opened by this bridge is
+// closed (SL/TP/manual/stop-out), push the realised result to the server so
+// the order record carries the actual broker outcome, not just "FILLED".
+// Sent as a FILLED->FILLED outcome update; status.php merges it into
+// order.outcome and records ORDER_CLOSED.
+void ReportClosedOutcome(ulong deal)
+{
+   if(!InpReportClosedOutcomes) return;
+   ulong posId = (ulong)HistoryDealGetInteger(deal, DEAL_POSITION_ID);
+   if(posId==0) return;
+   // Partial close: the position is still open, so there is no final outcome yet.
+   if(PositionSelectByTicket(posId)) return;
+   if(!HistorySelectByPosition(posId)) return;
+
+   // Recover the bridge orderId + broker ticket from the opening deal/order,
+   // and aggregate every OUT deal so a close split across several deals is
+   // reported once, with the position's total realised result.
+   string orderId = "", openTicket = "";
+   double profit=0, swap=0, commission=0, closePrice=0;
+   datetime closedAt=0;
+   long reasonCode=-1;
+   string symbol = HistoryDealGetString(deal, DEAL_SYMBOL);
+   int total = HistoryDealsTotal();
+   for(int i=0; i<total; i++)
+   {
+      ulong d = HistoryDealGetTicket(i);
+      if(d==0) continue;
+      long entry = (long)HistoryDealGetInteger(d, DEAL_ENTRY);
+      if(entry==DEAL_ENTRY_IN)
+      {
+         if(orderId=="")
+         {
+            orderId = ExtractOrderIdFromComment(HistoryDealGetString(d, DEAL_COMMENT));
+            ulong oTicket = (ulong)HistoryDealGetInteger(d, DEAL_ORDER);
+            if(orderId=="" && oTicket>0 && HistoryOrderSelect(oTicket))
+               orderId = ExtractOrderIdFromComment(HistoryOrderGetString(oTicket, ORDER_COMMENT));
+            if(orderId!="") openTicket = (string)oTicket;
+         }
+         continue;
+      }
+      if(entry!=DEAL_ENTRY_OUT && entry!=DEAL_ENTRY_OUT_BY) continue;
+      profit     += HistoryDealGetDouble(d, DEAL_PROFIT);
+      swap       += HistoryDealGetDouble(d, DEAL_SWAP);
+      commission += HistoryDealGetDouble(d, DEAL_COMMISSION);
+      datetime t  = (datetime)HistoryDealGetInteger(d, DEAL_TIME);
+      if(t>=closedAt) { closedAt=t; closePrice=HistoryDealGetDouble(d, DEAL_PRICE); reasonCode=HistoryDealGetInteger(d, DEAL_REASON); }
+   }
+   if(orderId=="") return;
+
+   int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   string reason = (reasonCode==DEAL_REASON_SL ? "SL" : reasonCode==DEAL_REASON_TP ? "TP" :
+                    reasonCode==DEAL_REASON_SO ? "STOPOUT" : reasonCode==DEAL_REASON_EXPERT ? "EXPERT" : "MANUAL");
+
+   string extra = "\"closePrice\":"+DoubleToString(closePrice,digits)+",\"profit\":"+DoubleToString(profit,2)+
+                  ",\"swap\":"+DoubleToString(swap,2)+",\"commission\":"+DoubleToString(commission,2)+
+                  ",\"closedAt\":"+(string)((long)closedAt)+",\"positionId\":"+(string)posId+
+                  ",\"closeReason\":\""+reason+"\"";
+   LogEvent("INFO","POSITION_CLOSED",orderId,"position="+(string)posId+" close="+DoubleToString(closePrice,digits)+
+            " profit="+DoubleToString(profit,2)+" reason="+reason);
+   // brokerTicket is the original order ticket (not the position id) so the
+   // server never overwrites the ticket recorded at fill time.
+   PostStatus(orderId,"FILLED",openTicket,"Position closed ("+reason+")",0.0,digits,extra);
+}
+
 void OnTradeTransaction(const MqlTradeTransaction &trans,
                          const MqlTradeRequest &request,
                          const MqlTradeResult &result)
@@ -1930,7 +2032,13 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    {
       if(!HistoryDealSelect(trans.deal)) return;
       if(!IsOwnMagic((long)HistoryDealGetInteger(trans.deal, DEAL_MAGIC))) return;
-      if((long)HistoryDealGetInteger(trans.deal, DEAL_ENTRY) != DEAL_ENTRY_IN) return; // only new fills
+      long dealEntry = (long)HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
+      if(dealEntry==DEAL_ENTRY_OUT || dealEntry==DEAL_ENTRY_OUT_BY)
+      {
+         ReportClosedOutcome(trans.deal);
+         return;
+      }
+      if(dealEntry != DEAL_ENTRY_IN) return; // only new fills
 
       ulong orderTicket = (ulong)HistoryDealGetInteger(trans.deal, DEAL_ORDER);
       if(orderTicket==0 || !HistoryOrderSelect(orderTicket)) return;

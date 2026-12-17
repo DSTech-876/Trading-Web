@@ -329,7 +329,7 @@ h3 {
   align-items: stretch;
 }
 @media (max-width: 920px) {
-  .layout-grid { grid-template-columns: 1fr; }
+  .layout-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* ---- Panels ---- */
@@ -337,7 +337,13 @@ h3 {
   display: flex;
   flex-direction: column;
   gap: var(--space-sm);
+  /* grid items default to min-width:auto, which let wide tables/inputs push the
+     single mobile column far past the viewport and force horizontal scrolling */
+  min-width: 0;
 }
+.left-panel .box,
+.left-panel .collapsible-body,
+.left-panel .tab-pane { min-width: 0; max-width: 100%; }
 
 /* ---- Sidebar scroll containment ---- */
 /* Sticky sidebar that stretches full page height and scrolls independently */
@@ -3474,6 +3480,111 @@ body.light-theme .strat-enable-row input[type="checkbox"]:checked {
 @media (max-width: 560px) {
   .bt-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Backtest dashboard: realism block, KPI cards, equity chart, trade inspector */
+.bt-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 760px) {
+  .bt-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .bt-grid-3 { grid-template-columns: minmax(0, 1fr); }
+}
+.bt-advanced {
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.35);
+}
+.bt-advanced > summary {
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  user-select: none;
+}
+.bt-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--text-primary);
+}
+.btn-small { padding: 4px 10px; font-size: 0.74rem; }
+.bt-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.bt-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--glass-border);
+  background: rgba(15, 23, 42, 0.55);
+  border-left: 3px solid rgba(148, 163, 184, 0.5);
+}
+.bt-kpi.pos { border-left-color: #22c55e; }
+.bt-kpi.neg { border-left-color: #ef4444; }
+.bt-kpi-k {
+  font-size: 0.66rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.bt-kpi-v {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.bt-kpi.pos .bt-kpi-v { color: #22c55e; }
+.bt-kpi.neg .bt-kpi-v { color: #ef4444; }
+.bt-chart-wrap {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.55);
+}
+.bt-chart-wrap canvas { width: 100%; display: block; }
+.bt-chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.bt-trades { margin-top: 10px; }
+.bt-trades .bt-results { max-height: 360px; overflow: auto; }
+.bt-trades .bt-table thead th { position: sticky; top: 0; background: rgba(15, 23, 42, 0.95); z-index: 1; }
+.bt-trade-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-weight: 400;
+}
+.bt-trade-filters select { font-size: 0.74rem; padding: 3px 6px; }
+.bt-table-clickable tbody tr { cursor: pointer; }
+.bt-table-clickable tbody tr:hover td { background: rgba(99, 102, 241, 0.08); }
+.bt-table tbody tr.bt-row-selected td { background: rgba(99, 102, 241, 0.18); }
+.bt-table tbody tr:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.bt-oos-robust { color: #22c55e; }
+.bt-oos-overfit, .bt-oos-unprofitable { color: #ef4444; }
+.bt-oos-insufficient, .bt-warn { color: #f59e0b; }
+.bt-res-win { color: #22c55e; font-weight: 600; }
+.bt-res-loss { color: #ef4444; font-weight: 600; }
+.bt-res-breakeven { color: #94a3b8; }
+.bt-res-expired { color: #f59e0b; }
+.bt-trade-ambiguous td { background: rgba(245, 158, 11, 0.06); }
 
 /* Feature 12: Signal notes */
 .signal-note-row {
