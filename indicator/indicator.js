@@ -29664,7 +29664,20 @@ function computeBacktestMetrics(trades, cfg) {
     /* Net R-multiple after costs: realised move (incl. cost drag) / initial risk. */
     let rMultiple = null;
     if (riskDist > 0) {
-      const netMove = units > 0 ? pnl / units : backtestDirSign(sig.dir) * (exit - entry);
+      let netMove;
+      if (units > 0) {
+        netMove = pnl / units;
+      } else if (Number.isFinite(sig.closedProfit) && contractSize > 0 && Number.isFinite(sig.gridLotSize) && sig.gridLotSize > 0) {
+        /* Grid trades carry units=0 (P&L is pre-computed), so the generic
+           pnl/units path can't be used. Derive R from net P&L divided by
+           the basket's monetary risk (riskDist in price terms converted to
+           money via the basket's lot size), so after-cost expectancy can't
+           retain the sign of the frictionless exit-price move. */
+        const riskUnits = sig.gridLotSize * contractSize;
+        netMove = pnl / riskUnits;
+      } else {
+        netMove = backtestDirSign(sig.dir) * (exit - entry);
+      }
       rMultiple = +(netMove / riskDist).toFixed(3);
       sumR += rMultiple; rCount++;
     }
@@ -29778,7 +29791,7 @@ function _btHarvest(strategy, sink, candle) {
       entry: s.entry, sl: s.sl, tp: s.tp,
       exitPrice: s.exitPrice, closedPrice: s.closedPrice, trailingSL: s.trailingSL,
       partialTpHit: s.partialTpHit, _breakeven: s._breakeven,
-      closedProfit: s.closedProfit || null,
+      closedProfit: Number.isFinite(s.closedProfit) ? s.closedProfit : null,
       gridLotSize: Number.isFinite(s.lotSize) ? s.lotSize : null,
       gridFills: Array.isArray(s.fills) ? s.fills.slice() : null,
       epoch: s.epoch || null,
@@ -30093,7 +30106,7 @@ async function _btReplayStrategy(strategy, data, fromEpoch, onProgress, opposite
           entry: s.entry, sl: s.sl, tp: s.tp,
           exitPrice: s.exitPrice, closedPrice: s.closedPrice, trailingSL: s.trailingSL,
           partialTpHit: s.partialTpHit, _breakeven: s._breakeven,
-          closedProfit: s.closedProfit || null,
+          closedProfit: Number.isFinite(s.closedProfit) ? s.closedProfit : null,
           gridLotSize: Number.isFinite(s.lotSize) ? s.lotSize : null,
           gridFills: Array.isArray(s.fills) ? s.fills.slice() : null,
           epoch: s.epoch || null,

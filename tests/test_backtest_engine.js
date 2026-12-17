@@ -42,6 +42,7 @@ const EXPORTED = [
   'formatBacktestReport', 'exportBacktestCSV', 'getBacktestEquityCurve',
   'exportBacktestReport', '_btHarvest', '_btSnapshotStrategyState',
   '_btRestoreStrategyState', '_btNum', '_btPF',
+  'normalizeBacktestCosts', 'getDefaultBacktestCosts', 'applyBacktestCosts',
   'getMarketType', 'getMarketTypeLabel', 'getBacktestSymbolUniverse',
   'resolveBacktestSymbols', '_btAggregateStrategyResults',
   '_btMirrorBothHit', '_btMirrorOppositeTrade',
@@ -63,6 +64,7 @@ function loadEngine() {
     'const SL_TP_TIE_RULES = ["conservative", "optimistic"];',
     'let slTpTieRule = "conservative";',
     'const SYMBOL_SPECS = { R_100: { type: "synthetic", contractSize: 1 }, frxEURUSD: { type: "forex", contractSize: 100000 } };',
+    'const BACKTEST_DEFAULT_COSTS = Object.freeze({ volatility: { spreadPct: 0.010, slippagePct: 0.002, commissionPerLot: 0 }, step: { spreadPct: 0.004, slippagePct: 0.001, commissionPerLot: 0 }, jump: { spreadPct: 0.015, slippagePct: 0.003, commissionPerLot: 0 }, boom: { spreadPct: 0.020, slippagePct: 0.005, commissionPerLot: 0 }, crash: { spreadPct: 0.020, slippagePct: 0.005, commissionPerLot: 0 }, forex: { spreadPct: 0.015, slippagePct: 0.003, commissionPerLot: 0 }, commodity: { spreadPct: 0.020, slippagePct: 0.003, commissionPerLot: 0 }, default: { spreadPct: 0.010, slippagePct: 0.002, commissionPerLot: 0 } });',
     'const STRATEGY_DISPLAY_LABELS = { demo_strat: "Demo Strategy" };',
     'const STRATEGY_TYPE_TO_OPPOSITE_KEY = { demo_strat: "demoStrat" };',
     'function resolveStrategyDisplayLabel(k, f) { return STRATEGY_DISPLAY_LABELS[k] || f; }',
@@ -375,6 +377,38 @@ test('a multi-symbol run reports one combined row per strategy', () => {
   assert.ok(agg.maxDrawdownPct > 0, 'a losing symbol must show up in the combined drawdown');
 
   assert.equal(api._btAggregateStrategyResults([], 1000).totalTrades, 0);
+});
+
+test('harvester preserves a zero closedProfit instead of treating it as missing', () => {
+  const api = loadEngine();
+  const history = [
+    { dir: 'BULL', result: 'WIN', entry: 1, sl: 0.5, tp: 2, closedProfit: 0, lotSize: 0.1, fills: [{ qty: 1, entry: 1, exit: 2 }] }
+  ];
+  const strategy = api.registerBacktestStrategy({ id: 'grid_demo', getHistory: () => history });
+  const sink = [];
+  api._btHarvest(strategy, sink, { epoch: 100 });
+  assert.equal(sink.length, 1);
+  assert.equal(sink[0].closedProfit, 0, 'a break-even grid basket must still be priced as a Grid trade, not fall back to null');
+});
+
+test('Grid net P&L after costs drives the R-multiple, not the frictionless move', () => {
+  const api = loadEngine();
+  /* Single BUY leg 100 -> 110, SL 90, size 0.1, with a $2 commission: gross
+     +$1, net -$1 after costs. R-multiple must flip sign to match the net
+     loss, not stay positive from the frictionless 1R move. */
+  const trades = [{
+    strategy: 'grid_demo', dir: 'BULL', result: 'WIN',
+    entry: 100, sl: 90, tp: 110, closedProfit: 1,
+    gridLotSize: 0.1, gridFills: [{ qty: 1, entry: 100, exit: 110 }]
+  }];
+  const cfg = {
+    symbol: 'R_100', startSec: 0, endSec: 1, initialBalance: 1000,
+    sizingMode: 'lot', lotSize: 1,
+    costs: { spreadPct: 0, slippagePct: 0, commissionPerLot: 20 }
+  };
+  const m = api.computeBacktestMetrics(trades, cfg);
+  assert.equal(+m.trades[0].pnl.toFixed(4), -1, 'net P&L after the $2 commission is -$1');
+  assert.equal(m.trades[0].rMultiple, -1, 'R-multiple must be derived from the net loss, not the gross +1R move');
 });
 
 test('every live side effect is gated behind _btSilent', () => {
