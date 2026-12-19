@@ -1296,7 +1296,7 @@ This section ranks all 14 strategies by their suitability for **scalping XAUUSD 
 | # | Strategy | Notes |
 |---|----------|-------|
 | **5** | **Power of 3 (ICT)** | Gold loves ICT methodology. Accumulation → Manipulation → Expansion maps perfectly to London open. FVG-based entry, 30-candle timeout. |
-| **1** | **Liquidity Sweep** | Gold has heavy liquidity pools at session highs/lows. 15m → 1m sweep detection with 1.5× ATR SL cap catches whipsaws well. |
+| **1** | **Liquidity Sweep** | Gold has heavy liquidity pools at session highs/lows. 15m → 1m sweep detection with stop beyond the sweep wick (0.5–2.0× ATR risk band) catches whipsaws well. |
 | **2** | **Stop Loss Hunt** | Gold frequently hunts retail stop clusters at key S/R (3+ touches). Short cooldown, good for rapid re-entries. |
 | **9** | **Fair Value Gap (FVG)** | Gold creates large FVGs during London/NY impulse moves. 60-candle lookback, Fib discount filter, engulfing confirmation at demand zones. |
 | **12** | **Orderblock** | Institutional order blocks are powerful on gold. Pending-signal guard prevents spam. |
@@ -1348,7 +1348,7 @@ For maximum scalping profitability on gold, enable these strategies together:
 - **Avoid Asian session scalping** — gold typically consolidates with wider spreads and false breakouts.
 - **Gold pip value:** Standard lot (100 oz) = ~$1 per $0.01 move. Micro lot (10 oz) = ~$0.10 per $0.01 move.
 - **Typical scalp target:** 50–200 pips ($0.50–$2.00 per move on gold) during active sessions.
-- **Risk management:** Gold's volatility means SL placement is critical. The ATR-based SL caps in Liquidity Sweep (1.5× ATR) and Grid Scalper MA (2.0× ATR) prevent oversized risk on spiky moves.
+- **Risk management:** Gold's volatility means SL placement is critical. The ATR-based SL caps in Liquidity Sweep (2.0× ATR) and Grid Scalper MA (2.0× ATR) prevent oversized risk on spiky moves.
 
 ---
 Best Strategies for Index Symbols & Profit Settings
