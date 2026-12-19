@@ -4545,6 +4545,7 @@ function gridV2_buildSignal(idx, sourceCandles = candles, runtime = null, legacy
       realizedProfit: 0,
       totalProfit: 0,
       floatingLoss: 0,
+      worstFloatingLoss: 0,
       peakProfit: 0,
       maxDrawdownAbs: 0,
       remainingSharePool: 1,
@@ -4617,6 +4618,7 @@ function gridV2_buildSignal(idx, sourceCandles = candles, runtime = null, legacy
     realizedProfit: 0,
     totalProfit: 0,
     floatingLoss: 0,
+    worstFloatingLoss: 0,
     peakProfit: 0,
     maxDrawdownAbs: 0,
     remainingSharePool: 1,
@@ -4647,6 +4649,12 @@ function gridV2_manageOpenSignal(signal, candle, idx) {
   signal.unrealizedProfit = gridV2_getUnrealizedProfit(signal, candle.close);
   signal.totalProfit = signal.realizedProfit + signal.unrealizedProfit;
   signal.floatingLoss = signal.totalProfit < 0 ? signal.totalProfit : 0;
+  /* Worst floating loss reached over the basket's life, at the configured
+     lot. The backtest engine rescales a basket to a risk-derived lot only
+     when this value — scaled the same way — stays within maxTradeLoss (a
+     fixed currency amount, not lot-linear); see _btGridBasketIsLotLinear(). */
+  signal.worstFloatingLoss = Math.min(signal.worstFloatingLoss || 0, signal.floatingLoss);
+  signal.maxTradeLossCap = settings.maxTradeLoss;
   signal.peakProfit = Math.max(signal.peakProfit || 0, signal.totalProfit);
   signal.maxDrawdownAbs = Math.max(signal.maxDrawdownAbs || 0, (signal.peakProfit || 0) - signal.totalProfit);
 
@@ -20146,8 +20154,12 @@ function setPhase(newPhase) {
     const FOCUS_DELAY_MS = 50;
     setTimeout(() => {
       if (multiPanels.has(panelSymbol)) {
-        focusPanel(panelSymbol);
-        showToast("📈 TRADE Signal", `${getSymbolLabel(panelSymbol)} entered TRADE phase — chart focused`, "trade", 5000);
+        /* focusPanel() defers itself (and returns false) if a backtest now
+           owns the chart globals; only announce the focus once it actually
+           happened. */
+        if (focusPanel(panelSymbol)) {
+          showToast("📈 TRADE Signal", `${getSymbolLabel(panelSymbol)} entered TRADE phase — chart focused`, "trade", 5000);
+        }
       }
     }, FOCUS_DELAY_MS);
   }
@@ -29631,18 +29643,48 @@ function _btGridBasketIsLotLinear(sig) {
 }
 
 /**
+ * True when rescaling the basket from its replayed lot to `lot` would have
+ * breached the fixed-currency max-trade-loss cap at some point during its
+ * life — even if the basket itself closed normally (WIN/LOSS/stop) at the
+ * replayed lot. The cap does not scale with the lot, so a worst floating
+ * loss that stayed under it at the recorded lot can exceed it once rescaled
+ * up; such a basket would have been force-closed by the cap before reaching
+ * its recorded outcome, so it must not be rescaled.
+ */
+function _btGridBasketCapWouldBreach(sig, lot) {
+  if (!(sig.gridLotSize > 0) || !(lot > 0)) return false;
+  if (!Number.isFinite(sig.gridMaxTradeLossCap) || !(sig.gridMaxTradeLossCap > 0)) return false;
+  if (!Number.isFinite(sig.gridWorstFloatingLoss) || !(sig.gridWorstFloatingLoss < 0)) return false;
+  const lotScale = lot / sig.gridLotSize;
+  return Math.abs(sig.gridWorstFloatingLoss) * lotScale >= sig.gridMaxTradeLossCap;
+}
+
+/**
  * Grid Scalper V2 replays its legs at the strategy's configured lot size and
  * reports a pre-computed `closedProfit`. Both the frictionless P&L and the
  * cost model are linear in the lot, so Risk % mode is honoured by rescaling
- * the basket to the lot that puts `riskPercent` of `balance` at planned risk.
- * Returns the lot to price the basket at (the recorded lot in Lot Size mode).
+ * the basket to the lot that puts `riskPercent` of `balance` at planned risk
+ * — unless that rescaled lot would have tripped the fixed-currency cap
+ * (see _btGridBasketCapWouldBreach()), in which case the basket stays at its
+ * replayed lot just like a basket the cap actually closed.
+ * Returns `{ lot, linear }`: the lot to price the basket at (the recorded
+ * lot in Lot Size mode, or whenever rescaling is unsafe) and whether that
+ * lot is genuinely risk-derived (so the portfolio aggregate may rescale it
+ * again against the combined balance — see _btAggregateStrategyResults()).
  */
-function _btGridLotForSizing(sig, balance, cfg) {
-  if (cfg.sizingMode !== "risk") return sig.gridLotSize;
-  if (!_btGridBasketIsLotLinear(sig)) return sig.gridLotSize;
+function _btGridBasketLotForSizing(sig, balance, cfg) {
+  if (cfg.sizingMode !== "risk") return { lot: sig.gridLotSize, linear: false };
+  if (!_btGridBasketIsLotLinear(sig)) return { lot: sig.gridLotSize, linear: false };
   const riskPerLot = _btGridPlannedRiskPerLot(sig);
-  if (!(riskPerLot > 0)) return sig.gridLotSize;
-  return (balance * (+cfg.riskPercent || 0) / 100) / riskPerLot;
+  if (!(riskPerLot > 0)) return { lot: sig.gridLotSize, linear: false };
+  const candidateLot = (balance * (+cfg.riskPercent || 0) / 100) / riskPerLot;
+  if (_btGridBasketCapWouldBreach(sig, candidateLot)) return { lot: sig.gridLotSize, linear: false };
+  return { lot: candidateLot, linear: true };
+}
+
+/** Lot-only convenience wrapper around _btGridBasketLotForSizing(). */
+function _btGridLotForSizing(sig, balance, cfg) {
+  return _btGridBasketLotForSizing(sig, balance, cfg).lot;
 }
 
 /**
@@ -29683,9 +29725,14 @@ function computeBacktestMetrics(trades, cfg) {
     if (Number.isFinite(sig.closedProfit)) {
       const isBasket = _btIsGridBasket(sig);
       /* In Risk % mode the basket is rescaled to a risk-derived lot (see
-         _btGridLotForSizing); P&L and costs below are all linear in the lot. */
-      gridLot = isBasket ? _btGridLotForSizing(sig, balance, cfg) : sig.gridLotSize;
-      gridRiskPerLot = isBasket && _btGridBasketIsLotLinear(sig) ? _btGridPlannedRiskPerLot(sig) : null;
+         _btGridBasketLotForSizing); P&L and costs below are all linear in
+         the lot. `linear` is false whenever the recorded lot must be kept
+         (Lot Size mode, a cap-closed basket, or a rescale that would have
+         tripped the fixed-currency cap), so the portfolio aggregate must
+         not attempt to rescale it again. */
+      const sizing = isBasket ? _btGridBasketLotForSizing(sig, balance, cfg) : null;
+      gridLot = isBasket ? sizing.lot : sig.gridLotSize;
+      gridRiskPerLot = isBasket && sizing.linear ? _btGridPlannedRiskPerLot(sig) : null;
       const lotScale = isBasket && sig.gridLotSize > 0 ? gridLot / sig.gridLotSize : 1;
       grossPnl = sig.closedProfit * lotScale;
       units = 0; /* P&L is pre-computed; units don't apply */
@@ -29895,6 +29942,8 @@ function _btHarvest(strategy, sink, candle) {
       gridSpacing: Number.isFinite(s.gridSpacing) ? s.gridSpacing : null,
       gridMaxTrades: Number.isFinite(s.maxTrades) ? s.maxTrades : null,
       gridCloseReason: typeof s.closeReason === "string" ? s.closeReason : null,
+      gridWorstFloatingLoss: Number.isFinite(s.worstFloatingLoss) ? s.worstFloatingLoss : null,
+      gridMaxTradeLossCap: Number.isFinite(s.maxTradeLossCap) ? s.maxTradeLossCap : null,
       initialStopLoss: Number.isFinite(s.initialStopLoss) ? s.initialStopLoss : null,
       epoch: s.epoch || null,
       exitEpoch: candle ? candle.epoch : null,
@@ -30214,6 +30263,8 @@ async function _btReplayStrategy(strategy, data, fromEpoch, onProgress, opposite
           gridSpacing: Number.isFinite(s.gridSpacing) ? s.gridSpacing : null,
           gridMaxTrades: Number.isFinite(s.maxTrades) ? s.maxTrades : null,
           gridCloseReason: typeof s.closeReason === "string" ? s.closeReason : null,
+      gridWorstFloatingLoss: Number.isFinite(s.worstFloatingLoss) ? s.worstFloatingLoss : null,
+      gridMaxTradeLossCap: Number.isFinite(s.maxTradeLossCap) ? s.maxTradeLossCap : null,
           initialStopLoss: Number.isFinite(s.initialStopLoss) ? s.initialStopLoss : null,
           epoch: s.epoch || null,
           exitEpoch: data.length > 0 ? data[data.length - 1].epoch : null
@@ -30368,6 +30419,15 @@ function _btAggregateStrategyResults(rows, initialBalance, cfg) {
       pnl = t.gridPnlPerLot * lot;
       t.cost = Number.isFinite(t.gridCostPerLot) ? t.gridCostPerLot * lot : 0;
       t.gridLot = lot;
+    } else if (Number.isFinite(t.gridLot)) {
+      /* Grid Scalper V2 basket whose lot could not be safely rescaled here
+         (Lot Size mode, a cap-closed basket, or a risk-derived lot that
+         would have tripped the fixed-currency max-trade-loss cap — see
+         _btGridBasketLotForSizing()). Keep the P&L computeBacktestMetrics()
+         already priced at the per-symbol balance: the single-leg fallback
+         below assumes entry/sl/dir describe one fill and uses "BULL"/"BEAR"
+         direction codes, while a basket's `dir` is "BUY"/"SELL" — it would
+         silently treat every basket as a short and invert its P&L. */
     } else if (cfg && cfg.sizingMode === "risk" && !Number.isNaN(t.rMultiple) && Number.isFinite(t.entry) && Number.isFinite(t.exit)) {
       const riskDist = Number.isFinite(t.sl) ? Math.abs(t.entry - t.sl) : 0;
       if (riskDist > 0 && Number.isFinite(cfg.riskPercent)) {
@@ -30792,6 +30852,13 @@ async function runStrategyBacktest(cfg) {
     /* Now that the live globals are back, let multi-panel feeds catch up on
        the candles/ticks that were parked while the replay ran. */
     if (typeof _btFlushDeferredPanelFeeds === "function") _btFlushDeferredPanelFeeds();
+    /* Replay any focusPanel() call that deferred itself while this run owned
+       the globals (see focusPanel()). */
+    if (_btPendingFocusSymbol != null) {
+      const sym = _btPendingFocusSymbol;
+      _btPendingFocusSymbol = null;
+      if (multiPanels.has(sym)) focusPanel(sym);
+    }
   }
 }
 
@@ -33539,6 +33606,10 @@ function updateStrategyBadges() {
 const MULTI_MAX_PANELS = 90;
 const multiPanels = new Map();   /* symbol → panel object */
 
+/* A focusPanel() call deferred because a backtest owned the chart globals
+   (see focusPanel()); replayed once runStrategyBacktest() restores them. */
+let _btPendingFocusSymbol = null;
+
 /* Multi-panel feed messages that arrived while a backtest owned the chart
    globals are parked here per panel (see panelWs.onmessage) and replayed by
    _btFlushDeferredPanelFeeds() once the run ends. */
@@ -33569,9 +33640,22 @@ function _btFlushDeferredPanelFeeds() {
     if (!Array.isArray(queued) || queued.length === 0) continue;
     const ws = p.ws;
     if (!ws || typeof ws.onmessage !== "function") continue;
-    for (const raw of queued) {
-      if (p.ws !== ws) break;   /* panel reconnected meanwhile — stale buffer */
-      try { ws.onmessage({ data: raw }); } catch (e) { addLog(`[Multi] ${p.symbol} deferred feed replay error: ${e.message}`); }
+    const prevHistorical = _historicalProcessing;
+    try {
+      for (let i = 0; i < queued.length; i++) {
+        if (p.ws !== ws) break;   /* panel reconnected meanwhile — stale buffer */
+        /* Every buffered tick except the newest is a stale, already-superseded
+           market state: replay it with live order dispatch and alerts
+           suppressed (_historicalProcessing, same as processAllCandles()), so
+           an entry built against it can never fire a real trade for a setup
+           the newest tick has already invalidated. Only the final tick —
+           which is the actual current market — runs the normal live path, so
+           dispatch is only permitted once validated against the newest state. */
+        _historicalProcessing = i < queued.length - 1 ? true : prevHistorical;
+        try { ws.onmessage({ data: queued[i] }); } catch (e) { addLog(`[Multi] ${p.symbol} deferred feed replay error: ${e.message}`); }
+      }
+    } finally {
+      _historicalProcessing = prevHistorical;
     }
   }
 }
@@ -33604,8 +33688,18 @@ function _flushDirtyPanels() {
   }
   _dirtyPanels.clear();
 
-  /* Refresh focused panel main view once per frame */
+  /* Refresh focused panel main view once per frame. A running backtest owns
+     the chart globals (see connectPanel()'s backtestEngineRunning guard), so
+     activatePanel() here would clobber the replay state mid-run — retry on a
+     later frame instead of consuming the dirty flag. */
   if (_focusedDirty) {
+    if (backtestEngineRunning) {
+      if (!_rafScheduled) {
+        _rafScheduled = true;
+        requestAnimationFrame(_flushDirtyPanels);
+      }
+      return;
+    }
     _focusedDirty = false;
     const fp = multiPanels.get(focusedPanelSymbol);
     if (fp) {
@@ -34200,7 +34294,15 @@ function createPanelCard(p) {
 /* ---- Focus a panel (show in main view) ---- */
 function focusPanel(symbol) {
   const p = multiPanels.get(symbol);
-  if (!p) return;
+  if (!p) return false;
+  if (backtestEngineRunning) {
+    /* A running backtest owns the chart globals (see connectPanel()'s
+       backtestEngineRunning guard); activatePanel() below would splice live
+       state into the replay. Defer the focus switch and retry it once
+       runStrategyBacktest() restores the live globals. */
+    _btPendingFocusSymbol = symbol;
+    return false;
+  }
   focusedPanelSymbol = symbol;
 
   /* Update active visual */
@@ -34227,6 +34329,7 @@ function focusPanel(symbol) {
   renderScalpAlerts();
   renderScalpTickerBanner();
   renderStrategyTickerBanner();
+  return true;
 }
 /**
  * Sync all filter checkbox / input UI elements from current global filter variables.
