@@ -324,6 +324,52 @@ test('grid basket P&L is rescaled to the risk-% lot against the planned worst-ca
      basket's "BUY" for a short, and would invert this loss into a profit. */
   const cappedAgg = sb._btAggregateStrategyResults([{ symbol: 'R_75', trades: cappedM.trades }], 2000, Object.assign({ sizingMode: 'risk', riskPercent: 1 }, base));
   assert.ok(Math.abs(cappedAgg.netProfit + 0.4) < 1e-9, 'aggregate keeps the capped basket at its replayed loss, not an inverted profit');
+  /* A lot that passes the cap check at the per-symbol balance (1000) can
+     still breach it once _btAggregateStrategyResults() resizes against a
+     larger combined portfolio balance (10000): at the per-symbol lot the
+     scaled worst floating loss stays under the cap (gridRiskPerLot stays
+     finite above), but at the much bigger portfolio-derived lot it would
+     have tripped the fixed-currency cap. The aggregate must recheck and,
+     if it breaches, price the basket at its actual replayed lot instead
+     — same as a basket the cap already closed. */
+  const portfolioBreach = Object.assign({}, basket, {
+    gridWorstFloatingLoss: -0.5, gridMaxTradeLossCap: 100
+  });
+  const portfolioBreachM = sb.computeBacktestMetrics([portfolioBreach], Object.assign({ sizingMode: 'risk', riskPercent: 1 }, base));
+  assert.ok(Number.isFinite(portfolioBreachM.trades[0].gridRiskPerLot), 'per-symbol balance does not breach the cap, so it stays linear here');
+  const portfolioBreachAgg = sb._btAggregateStrategyResults([{ symbol: 'R_75', trades: portfolioBreachM.trades }], 10000, Object.assign({ sizingMode: 'risk', riskPercent: 1 }, base));
+  assert.ok(Math.abs(portfolioBreachAgg.netProfit - 0.05) < 1e-9, 'aggregate falls back to the replayed lot when the portfolio-resized lot would breach the cap');
+  assert.ok(Math.abs(portfolioBreachAgg.trades[0].gridLot - 0.01) < 1e-9, 'aggregate records the replayed lot, not the breaching portfolio lot');
+});
+
+test('Grid Scalper V2 worst floating loss is not recorded from a candle that exits at TP3 (or the stop) intrabar', () => {
+  const sb = loadIndicator();
+  /* BUY basket, single leg @ 100, stop 90 (risk 10). TP1/TP2/TP3 at
+     110/115/122. The candle's high clears TP3 but its close (80) implies a
+     deep hypothetical floating loss if the basket were still open at the
+     close — it isn't, because TP3 is hit intrabar first. */
+  const signal = {
+    dir: 'BUY', entry: 100, atr: 1,
+    maxTrades: 1, gridSpacing: 5, lotSize: 1,
+    trades: [{ level: 1, entry: 100, remaining: 1, openedIdx: 0 }],
+    tpShares: { tp1: 0.3, tp2: 0.3, tp3: 0.4 },
+    tpRR: { tp1: 1, tp2: 1.5, tp3: 2.2 },
+    stopMode: 'atr', stopLoss: 90, initialStopLoss: 90, sl: 90,
+    targets: [], fills: [],
+    realizedProfit: 0, totalProfit: 0, floatingLoss: 0, worstFloatingLoss: 0,
+    peakProfit: 0, maxDrawdownAbs: 0,
+    remainingSharePool: 1, breakEvenMoved: false,
+    result: 'PENDING', status: 'ACTIVE', closeReason: '',
+    candleIdx: 0
+  };
+  sb.gridV2_refreshSignalLevels(signal);
+  const candle = { open: 105, high: 125, low: 94, close: 80 };
+  const result = sb.gridV2_manageOpenSignal(signal, candle, 1);
+  assert.equal(result, true);
+  assert.equal(signal.status, 'CLOSED');
+  assert.equal(signal.result, 'WIN');
+  assert.equal(signal.worstFloatingLoss, 0, 'the closing-candle hypothetical floating loss must not be recorded once TP3 already closed the basket intrabar');
+  assert.equal(signal.peakProfit, 0, 'peak/drawdown tracking is likewise skipped once the basket exits before the cap check');
 });
 
 test('multi-panel feed messages are deferred while a backtest owns the chart globals, then replayed', () => {

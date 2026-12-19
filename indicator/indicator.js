@@ -4649,14 +4649,6 @@ function gridV2_manageOpenSignal(signal, candle, idx) {
   signal.unrealizedProfit = gridV2_getUnrealizedProfit(signal, candle.close);
   signal.totalProfit = signal.realizedProfit + signal.unrealizedProfit;
   signal.floatingLoss = signal.totalProfit < 0 ? signal.totalProfit : 0;
-  /* Worst floating loss reached over the basket's life, at the configured
-     lot. The backtest engine rescales a basket to a risk-derived lot only
-     when this value — scaled the same way — stays within maxTradeLoss (a
-     fixed currency amount, not lot-linear); see _btGridBasketIsLotLinear(). */
-  signal.worstFloatingLoss = Math.min(signal.worstFloatingLoss || 0, signal.floatingLoss);
-  signal.maxTradeLossCap = settings.maxTradeLoss;
-  signal.peakProfit = Math.max(signal.peakProfit || 0, signal.totalProfit);
-  signal.maxDrawdownAbs = Math.max(signal.maxDrawdownAbs || 0, (signal.peakProfit || 0) - signal.totalProfit);
 
   if (!signal.breakEvenMoved && signal.riskPerUnit > 0) {
     const beTrigger = signal.dir === "BUY"
@@ -4696,6 +4688,19 @@ function gridV2_manageOpenSignal(signal, candle, idx) {
     gridV2_finalizeSignal(signal, signal.realizedProfit >= 0 ? "WIN" : "LOSS", signal.stopLoss, idx, signal.breakEvenMoved ? "Break-even stop" : "Stop loss hit");
     return true;
   }
+  /* Worst floating loss reached over the basket's life, at the configured
+     lot. The backtest engine rescales a basket to a risk-derived lot only
+     when this value — scaled the same way — stays within maxTradeLoss (a
+     fixed currency amount, not lot-linear); see _btGridBasketIsLotLinear().
+     Tracked only here — after the target/stop early returns above — so a
+     candle that closed below entry on its way to tagging TP3 or the stop
+     intrabar isn't recorded as a new worst loss the basket never actually
+     sat at before exiting via that target/stop. */
+  signal.worstFloatingLoss = Math.min(signal.worstFloatingLoss || 0, signal.floatingLoss);
+  signal.maxTradeLossCap = settings.maxTradeLoss;
+  signal.peakProfit = Math.max(signal.peakProfit || 0, signal.totalProfit);
+  signal.maxDrawdownAbs = Math.max(signal.maxDrawdownAbs || 0, (signal.peakProfit || 0) - signal.totalProfit);
+
   if (Math.abs(signal.totalProfit) >= settings.maxTradeLoss && signal.totalProfit < 0) {
     gridV2_closeAll(signal, candle.close);
     gridV2_finalizeSignal(signal, "LOSS", candle.close, idx, GRID_V2_CAP_CLOSE_REASON);
@@ -4818,15 +4823,20 @@ function processGridScalperV2() {
     stampSignalLifecycle(signal);
     gridScalperV2History.unshift(signal);
     if (gridScalperV2History.length > GRID_SCALPER_V2_MAX_HISTORY) gridScalperV2History.pop();
-    playStrategyAlert(signal.dir);
     const sym = signal.symbol || "--";
     addLog(`💹 GRID SCALPER V2 ${signal.dir === "BUY" ? "▲ BUY" : "▼ SELL"} — ${sym} @ ${fmtPrice(signal.entry, sym)} | Regime ${signal.regime} | Confidence ${signal.confidenceScore}% | Entry ${signal.entryScore}% | Grid ${fmtPrice(signal.gridSpacing, sym)} | Max Levels ${signal.maxTrades}`);
-    showToast(`Grid Scalper V2 ${signal.dir === "BUY" ? "▲ BUY" : "▼ SELL"}`, `${sym} • ${signal.regime} • Confidence ${signal.confidenceScore}% • Entry ${signal.entryScore}%`, "trade", 10000);
-    if (notificationsEnabled && "Notification" in window && Notification.permission === "granted") {
-      throttledNotification("Grid Scalper V2", `${sym} ${signal.dir} • ${signal.regime}\nADX ${fmt(signal.adx, 1)} • ATR ${fmt(signal.atr, 4)} • Levels ${signal.maxTrades}`);
-    }
-    if (telegramStrategyAutoSend) {
-      setTimeout(() => sendTelegramStrategyAlert(signal), CHART_RENDER_DELAY_MS);
+    /* Suppress live-only alerts for a historical/superseded replay — e.g. a
+       stale tick replayed by _btFlushDeferredPanelFeeds() — while still
+       rebuilding strategy state above (history, dashboard, auto-trade gate). */
+    if (!_historicalProcessing) {
+      playStrategyAlert(signal.dir);
+      showToast(`Grid Scalper V2 ${signal.dir === "BUY" ? "▲ BUY" : "▼ SELL"}`, `${sym} • ${signal.regime} • Confidence ${signal.confidenceScore}% • Entry ${signal.entryScore}%`, "trade", 10000);
+      if (notificationsEnabled && "Notification" in window && Notification.permission === "granted") {
+        throttledNotification("Grid Scalper V2", `${sym} ${signal.dir} • ${signal.regime}\nADX ${fmt(signal.adx, 1)} • ATR ${fmt(signal.atr, 4)} • Levels ${signal.maxTrades}`);
+      }
+      if (telegramStrategyAutoSend) {
+        setTimeout(() => sendTelegramStrategyAlert(signal), CHART_RENDER_DELAY_MS);
+      }
     }
     renderStrategyAlerts();
     updateGridScalperV2DashboardUI();
@@ -15268,6 +15278,11 @@ function replaySkippedRetestCandlesInner(fromIdx, toIdx) {
 }
 
 function processAllCandles() {
+  /* A caller already inside a historical/suppressed context (e.g. the
+     deferred multi-panel feed replay — see _btFlushDeferredPanelFeeds())
+     must stay suppressed once this returns; only a top-level (live) caller
+     should have the flag cleared again. */
+  const prevHistorical = _historicalProcessing;
   _historicalProcessing = true;
   openingRange = null;
   breakout = null;
@@ -15292,7 +15307,7 @@ function processAllCandles() {
   resetSessionRanges();
 
   if (candles.length === 0) {
-    _historicalProcessing = false;
+    _historicalProcessing = prevHistorical;
     return;
   }
   rangeStartEpoch = candles[0].epoch;
@@ -15382,7 +15397,7 @@ function processAllCandles() {
 
   cleanupPendingSignalsForSymbol(getActiveSymbol(), "breakout_retest");
   updateStateUI();
-  _historicalProcessing = false;
+  _historicalProcessing = prevHistorical;
 }
 
 function processLatestCandle(isClosedCandle = true) {
@@ -27237,28 +27252,33 @@ function processLiquiditySweep() {
   liquiditySweepHistory.unshift(signal);
   if (liquiditySweepHistory.length > LIQUIDITY_SWEEP_MAX_HISTORY) liquiditySweepHistory.pop();
 
-  /* Audio alert */
-  playStrategyAlert(signal.dir);
-
   /* Log */
   const symbol = getActiveSymbol() || "--";
   addLog(`🌊 LIQUIDITY SWEEP ${signal.dir === "BULL" ? "▲ BUY" : "▼ SELL"} — ${symbol} @ ${fmtPrice(signal.entry, symbol)} | Range [${fmtPrice(signal.range.low, symbol)}–${fmtPrice(signal.range.high, symbol)}] | SL ${fmtPrice(signal.sl, symbol)} | TP ${fmtPrice(signal.tp, symbol)}`);
 
-  showToast(
-    `Liquidity Sweep ${signal.dir === "BULL" ? "▲ BUY" : "▼ SELL"}`,
-    `${symbol} @ ${fmtPrice(signal.entry, symbol)} | SL: ${fmtPrice(signal.sl, symbol)} | TP: ${fmtPrice(signal.tp, symbol)}`,
-    "trade", 10000
-  );
+  /* Suppress live-only alerts for a historical/superseded replay — e.g. a
+     stale tick replayed by _btFlushDeferredPanelFeeds() — while still
+     rebuilding strategy state above (history, confluence, auto-trade gate). */
+  if (!_historicalProcessing) {
+    /* Audio alert */
+    playStrategyAlert(signal.dir);
 
-  /* Browser notification */
-  if (notificationsEnabled && "Notification" in window && Notification.permission === "granted") {
-    const body = `🌊 ${signal.dir} Liquidity Sweep — ${symbol} @ ${fmtPrice(signal.entry, symbol)}\nSL: ${fmtPrice(signal.sl, symbol)} | TP: ${fmtPrice(signal.tp, symbol)}`;
-    throttledNotification("IT Guru: Liquidity Sweep!", body);
-  }
+    showToast(
+      `Liquidity Sweep ${signal.dir === "BULL" ? "▲ BUY" : "▼ SELL"}`,
+      `${symbol} @ ${fmtPrice(signal.entry, symbol)} | SL: ${fmtPrice(signal.sl, symbol)} | TP: ${fmtPrice(signal.tp, symbol)}`,
+      "trade", 10000
+    );
 
-  /* Telegram alert (delayed to let canvas redraw first) */
-  if (telegramStrategyAutoSend) {
-    setTimeout(() => sendTelegramStrategyAlert(signal), CHART_RENDER_DELAY_MS);
+    /* Browser notification */
+    if (notificationsEnabled && "Notification" in window && Notification.permission === "granted") {
+      const body = `🌊 ${signal.dir} Liquidity Sweep — ${symbol} @ ${fmtPrice(signal.entry, symbol)}\nSL: ${fmtPrice(signal.sl, symbol)} | TP: ${fmtPrice(signal.tp, symbol)}`;
+      throttledNotification("IT Guru: Liquidity Sweep!", body);
+    }
+
+    /* Telegram alert (delayed to let canvas redraw first) */
+    if (telegramStrategyAutoSend) {
+      setTimeout(() => sendTelegramStrategyAlert(signal), CHART_RENDER_DELAY_MS);
+    }
   }
 
   renderStrategyAlerts();
@@ -29651,12 +29671,15 @@ function _btGridBasketIsLotLinear(sig) {
  * up; such a basket would have been force-closed by the cap before reaching
  * its recorded outcome, so it must not be rescaled.
  */
+function _btGridCapWouldBreach(worstFloatingLoss, maxTradeLossCap, baseLot, candidateLot) {
+  if (!(baseLot > 0) || !(candidateLot > 0)) return false;
+  if (!Number.isFinite(maxTradeLossCap) || !(maxTradeLossCap > 0)) return false;
+  if (!Number.isFinite(worstFloatingLoss) || !(worstFloatingLoss < 0)) return false;
+  const lotScale = candidateLot / baseLot;
+  return Math.abs(worstFloatingLoss) * lotScale >= maxTradeLossCap;
+}
 function _btGridBasketCapWouldBreach(sig, lot) {
-  if (!(sig.gridLotSize > 0) || !(lot > 0)) return false;
-  if (!Number.isFinite(sig.gridMaxTradeLossCap) || !(sig.gridMaxTradeLossCap > 0)) return false;
-  if (!Number.isFinite(sig.gridWorstFloatingLoss) || !(sig.gridWorstFloatingLoss < 0)) return false;
-  const lotScale = lot / sig.gridLotSize;
-  return Math.abs(sig.gridWorstFloatingLoss) * lotScale >= sig.gridMaxTradeLossCap;
+  return _btGridCapWouldBreach(sig.gridWorstFloatingLoss, sig.gridMaxTradeLossCap, sig.gridLotSize, lot);
 }
 
 /**
@@ -29835,6 +29858,13 @@ function computeBacktestMetrics(trades, cfg) {
       gridPnlPerLot: gridLot != null && gridLot > 0 ? pnl / gridLot : null,
       gridCostPerLot: gridLot != null && gridLot > 0 ? cost / gridLot : null,
       gridRiskPerLot: gridRiskPerLot != null && gridRiskPerLot > 0 ? gridRiskPerLot : null,
+      /* Grid baskets: the basket's actual replayed lot and max-trade-loss cap
+         metadata, so a portfolio-level rescale in _btAggregateStrategyResults()
+         can recheck the cap against the larger combined-balance lot instead of
+         just trusting the per-symbol-balance check already done above. */
+      gridReplayedLot: gridLot != null && sig.gridLotSize > 0 ? +sig.gridLotSize.toFixed(8) : null,
+      gridWorstFloatingLoss: gridLot != null && Number.isFinite(sig.gridWorstFloatingLoss) ? sig.gridWorstFloatingLoss : null,
+      gridMaxTradeLossCap: gridLot != null && Number.isFinite(sig.gridMaxTradeLossCap) ? sig.gridMaxTradeLossCap : null,
       partialTpHit: sig.partialTpHit === true,
       trailingUsed: Number.isFinite(sig.trailingSL),
       breakeven: sig._breakeven === true,
@@ -30416,9 +30446,23 @@ function _btAggregateStrategyResults(rows, initialBalance, cfg) {
       /* Grid Scalper V2 basket: entry/exit describe only the first leg, so
          re-size via the per-lot figures recorded by computeBacktestMetrics(). */
       const lot = (balance * (+cfg.riskPercent || 0) / 100) / t.gridRiskPerLot;
-      pnl = t.gridPnlPerLot * lot;
-      t.cost = Number.isFinite(t.gridCostPerLot) ? t.gridCostPerLot * lot : 0;
-      t.gridLot = lot;
+      /* The per-symbol check in _btGridBasketLotForSizing() only verified this
+         basket's risk-derived lot against its own (smaller) per-symbol balance.
+         Resizing again here against the larger combined portfolio balance can
+         produce a lot that would have tripped the fixed-currency max-trade-loss
+         cap even though the per-symbol lot didn't — reprice at the basket's
+         actual replayed lot instead when that's the case, exactly like a
+         basket the cap already closed (see _btGridBasketCapWouldBreach()). */
+      if (_btGridCapWouldBreach(t.gridWorstFloatingLoss, t.gridMaxTradeLossCap, t.gridReplayedLot, lot)) {
+        const replayedLot = t.gridReplayedLot;
+        pnl = t.gridPnlPerLot * replayedLot;
+        t.cost = Number.isFinite(t.gridCostPerLot) ? t.gridCostPerLot * replayedLot : 0;
+        t.gridLot = replayedLot;
+      } else {
+        pnl = t.gridPnlPerLot * lot;
+        t.cost = Number.isFinite(t.gridCostPerLot) ? t.gridCostPerLot * lot : 0;
+        t.gridLot = lot;
+      }
     } else if (Number.isFinite(t.gridLot)) {
       /* Grid Scalper V2 basket whose lot could not be safely rescaled here
          (Lot Size mode, a cap-closed basket, or a risk-derived lot that
@@ -34764,8 +34808,11 @@ function connectPanel(p) {
 
     /* Auto-send Telegram for a TRADE signal found during the historical batch.
        processAllCandles() suppressed auto-send via _historicalProcessing=true, so
-       we trigger it here — once per trade — for any active, unsent TRADE setup. */
-    if (msg.candles && telegramAutoSend && p.phase === "TRADE" && p.trade && !p._tradeTelegramSent) {
+       we trigger it here — once per trade — for any active, unsent TRADE setup.
+       Still gated on _historicalProcessing: a stale, superseded batch replayed by
+       _btFlushDeferredPanelFeeds() (every queued tick except the newest) must not
+       announce a setup the newest tick may have already invalidated. */
+    if (msg.candles && !_historicalProcessing && telegramAutoSend && p.phase === "TRADE" && p.trade && !p._tradeTelegramSent) {
       p._tradeTelegramSent = true;
       addLog("📤 Telegram auto-send triggered — active TRADE signal");
       setTimeout(() => sendPanelTelegramAlert(p.symbol, { requireActiveEntry: true }), CHART_RENDER_DELAY_MS);
