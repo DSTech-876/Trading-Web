@@ -918,6 +918,16 @@ Notes:
 - JSON/CSV exports contain every row, and the JSON report additionally carries
   `config.symbols`, `config.settingsBySymbol` and a `perSymbol` section listing the
   candle count (or skip reason) for each instrument.
+- **Risk % sizing covers every strategy, including Grid Scalper V2.** The grid replays
+  its legs at its configured lot and the engine then rescales each basket to the lot
+  that puts the chosen risk % at planned risk (every grid level filled and the whole
+  basket stopped at its original stop), so grid results are comparable with the other
+  strategies' risk-sized trades. Baskets the grid itself closed via its fixed-currency
+  **Max trade loss** cap are kept at their replayed lot, because that exit is not
+  proportional to lot size.
+- **Multi-panel feeds pause while a backtest runs.** Live panel candles are buffered and
+  applied once the replay finishes, so live prices can never leak into the replay
+  (or replay candles into a live panel).
 
 ---
 

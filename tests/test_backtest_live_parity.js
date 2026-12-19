@@ -269,12 +269,99 @@ test('liquidity sweep stop sits beyond the sweep wick and tight-stop setups are 
   assert.equal(detect({ open: 97.5, high: 97.9, low: 95.5, close: 97.8, epoch: 3 }), null, 'risk below the ATR floor is rejected');
 });
 
-test('Risk % mode skips Grid Scalper V2 in multi-strategy runs but rejects it on its own', async () => {
+test('Risk % mode runs Grid Scalper V2 (alone and with others) by re-sizing baskets to a risk-derived lot', async () => {
   const data = syntheticCandles(300, { seed: 2 });
   const sb = loadIndicator();
   const risk = { sizingMode: 'risk', riskPercent: 1 };
   const report = await runBacktest(sb, data, ['live_scalp', 'grid_scalper_v2'], risk);
-  assert.deepEqual(plain(report.results.map(r => r.strategyId)), ['live_scalp']);
-  assert.equal(report.config.skippedStrategies[0].strategyId, 'grid_scalper_v2');
-  await assert.rejects(runBacktest(sb, data, 'grid_scalper_v2', risk), /fixed lot sizing/);
+  assert.deepEqual(plain(report.results.map(r => r.strategyId)).sort(), ['grid_scalper_v2', 'live_scalp']);
+  assert.deepEqual(plain(report.config.skippedStrategies), []);
+  const solo = await runBacktest(sb, data, 'grid_scalper_v2', risk);
+  assert.equal(solo.results[0].strategyId, 'grid_scalper_v2');
+});
+
+test('grid basket P&L is rescaled to the risk-% lot against the planned worst-case basket risk', () => {
+  const sb = loadIndicator();
+  /* BUY basket: first leg 100, stop 90, 3 levels 4 apart → planned risk per
+     1.0 lot = 10 + 6 + 2 = 18. Replayed at lot 0.01: one leg closed +5 → +0.05. */
+  const basket = {
+    strategy: 'grid_scalper_v2', dir: 'BUY', result: 'WIN',
+    entry: 100, sl: 90, tp: 105, closedPrice: 105,
+    closedProfit: 0.05, gridLotSize: 0.01, gridFills: [{ entry: 100, exit: 105, qty: 1 }],
+    gridSpacing: 4, gridMaxTrades: 3, initialStopLoss: 90, epoch: 10, exitEpoch: 20
+  };
+  const base = { symbol: 'R_75', initialBalance: 1000, startSec: 0, costs: null };
+  const lot = sb.computeBacktestMetrics([basket], Object.assign({ sizingMode: 'lot', lotSize: 1 }, base));
+  assert.ok(Math.abs(lot.netProfit - 0.05) < 1e-9, 'Lot Size mode keeps the replayed fixed-lot P&L');
+  const riskM = sb.computeBacktestMetrics([basket], Object.assign({ sizingMode: 'risk', riskPercent: 1 }, base));
+  const expectedLot = (1000 * 0.01) / 18;
+  const t = riskM.trades[0];
+  assert.ok(Math.abs(t.gridLot - expectedLot) < 1e-7, `lot ${t.gridLot} should be ${expectedLot}`);
+  assert.ok(Math.abs(riskM.netProfit - 0.05 * (expectedLot / 0.01)) < 1e-9);
+  assert.ok(Math.abs(t.rMultiple - (riskM.netProfit / (10 * expectedLot))) < 1e-3, 'R uses the re-sized lot');
+  /* a basket closed by the fixed-currency max-trade-loss cap is not lot-linear → stays at its replayed lot */
+  const capped = Object.assign({}, basket, { result: 'LOSS', closedProfit: -0.4, gridFills: [{ entry: 100, exit: 60, qty: 1 }], gridCloseReason: 'Max trade loss reached' });
+  const cappedM = sb.computeBacktestMetrics([capped], Object.assign({ sizingMode: 'risk', riskPercent: 1 }, base));
+  assert.ok(Math.abs(cappedM.netProfit + 0.4) < 1e-9, 'cap-closed basket is not rescaled');
+  assert.equal(cappedM.trades[0].gridRiskPerLot, null);
+  /* portfolio aggregate re-sizes against the combined balance too */
+  const agg = sb._btAggregateStrategyResults([{ symbol: 'R_75', trades: riskM.trades }], 2000, Object.assign({ sizingMode: 'risk', riskPercent: 1 }, base));
+  assert.ok(Math.abs(agg.netProfit - 0.05 * ((2000 * 0.01 / 18) / 0.01)) < 1e-9);
+});
+
+test('multi-panel feed messages are deferred while a backtest owns the chart globals, then replayed', () => {
+  const sb = loadIndicator();
+  const ev = code => vm.runInContext(code, sb);
+  const p = ev("const __p = createPanelState('R_25'); multiPanels.set('R_25', __p); connectPanel(__p); __p;");
+  assert.equal(typeof p.ws.onmessage, 'function');
+
+  /* Simulate a replay in progress: the backtest owns `candles`. */
+  const replay = syntheticCandles(50, { seed: 5, price: 7300 });
+  ev(`backtestEngineRunning = true; candles = ${JSON.stringify(replay)};`);
+  const live = syntheticCandles(40, { seed: 9, start: 1800000000, price: 4000 });
+  p.ws.onmessage({ data: JSON.stringify({ msg_type: 'candles', candles: live }) });
+  p.ws.onmessage({ data: JSON.stringify({ msg_type: 'ohlc', ohlc: { open: 4001, high: 4002, low: 4000, close: 4001.5, open_time: 1800000000 + 40 * 60 } }) });
+
+  assert.equal(plain(ev('candles.length')), 50, 'live candles must not replace the replay series');
+  assert.equal(plain(ev('candles[candles.length - 1].close')), replay[replay.length - 1].close);
+  assert.equal(p._btDeferred.length, 2);
+  assert.ok(!Array.isArray(p.candles) || p.candles.length === 0, 'panel state untouched while deferred');
+
+  /* Run ends → buffered feed is applied to the panel's own state. */
+  ev('backtestEngineRunning = false;');
+  sb._btFlushDeferredPanelFeeds();
+  assert.equal(p._btDeferred, null);
+  assert.ok(Array.isArray(p.candles) && p.candles.length >= 40, `panel received its history batch (${p.candles && p.candles.length})`);
+  assert.equal(plain(ev('_multiPanelProcessing')), null);
+});
+
+test('sweep strategies reject stops whose round-trip cost exceeds 15% of 1R on Step Indices (ATR floor alone passes them)', () => {
+  const sb = loadIndicator();
+  /* Step Index 300 at ~13,000: default step costs 0.004% spread + 2×0.001% slippage
+     → ≈0.78/unit round trip → minimum tradable risk ≈ 5.2 points. ATR 10 → ATR floor
+     is only 5 points, so a 5.1-point stop passes the ATR floor but not the cost floor. */
+  assert.ok(Math.abs(sb.getEstimatedRoundTripCostPerUnit('stpRNG3', 13000) - 0.78) < 1e-9);
+  assert.equal(sb.isRiskTooSmallForCosts('stpRNG3', 13000, 5.1), true);
+  assert.equal(sb.isRiskTooSmallForCosts('stpRNG3', 13000, 5.3), false);
+  /* Volatility index: the cost floor (≈0.014% of price / 0.15 ≈ 0.09%) sits below
+     the existing 0.5×ATR floor (V75 5m ATR ≈ 0.3% of price → ≈0.15%), so it never
+     binds there; on a Step Index (ATR ≈ 0.05% of price → floor 0.025%) it does. */
+  const volCostFloor = sb.getEstimatedRoundTripCostPerUnit('R_75', 13000) / 0.15;
+  assert.ok(volCostFloor < 0.5 * 13000 * 0.003, `volatility cost floor ${volCostFloor} must stay below the ATR floor`);
+  const stepCostFloor = sb.getEstimatedRoundTripCostPerUnit('stpRNG3', 13000) / 0.15;
+  assert.ok(stepCostFloor > 0.5 * 13000 * 0.0005, `step cost floor ${stepCostFloor} must exceed the ATR floor`);
+
+  const detect = (symbol, sweepLow) => plain(vm.runInContext(`
+    liquiditySweepEnabled = true; liquiditySweepHistory = []; lastLiquiditySweepIdx = -999;
+    emaFast = []; emaSlow = []; atrValue = 10; _multiPanelProcessing = ${JSON.stringify(symbol)};
+    candles = [{ open: 13000, high: 13005, low: 12995, close: 13000, epoch: 1 },
+               { open: 13000, high: 13004, low: 12996, close: 13000, epoch: 2 },
+               { open: 12997, high: 12999, low: ${sweepLow}, close: 12998, epoch: 3 }];
+    detectLiquiditySweep();`, sb));
+  /* risk = close − (low − 0.1·ATR·slBufferMult); choose lows giving ≈4 vs ≈12 points */
+  assert.equal(detect('stpRNG3', 12995), null, 'tight step stop rejected by the cost floor');
+  const ok = detect('stpRNG3', 12987);
+  assert.ok(ok && ok.dir === 'BULL', 'wider step stop still trades');
+  const vol = detect('R_75', 12983);
+  assert.ok(vol && vol.dir === 'BULL', 'volatility index detection unaffected');
 });

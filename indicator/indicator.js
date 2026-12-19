@@ -3711,6 +3711,27 @@ const LIQUIDITY_SWEEP_MAX_SL_ATR = 2.0;  /* max SL distance as ATR multiple — 
 const LIQUIDITY_SWEEP_MIN_SL_ATR = 0.5;
 let lastLiquiditySweepIdx = -999;
 
+/* Cost-aware risk floor shared by the sweep strategies. ATR floors alone are
+   not enough on Step Indices: their ATR is tiny relative to price, so a stop
+   of 0.5–1 ATR can still be only a few points while the round-trip spread/
+   slippage (≈0.006% of a 4,000–13,000 price) is a sizeable fraction of 1R.
+   Require that the estimated round-trip cost consumes no more than this share
+   of 1R; on volatility indices the ATR floor remains the binding constraint. */
+const MAX_COST_SHARE_OF_RISK = 0.15;
+
+/** Estimated round-trip execution cost per unit for `symbol` at `price`. */
+function getEstimatedRoundTripCostPerUnit(symbol, price) {
+  if (!(price > 0) || typeof getDefaultBacktestCosts !== "function") return 0;
+  const c = getDefaultBacktestCosts(symbol);
+  return price * ((c.spreadPct || 0) + 2 * (c.slippagePct || 0)) / 100;
+}
+
+/** True when `risk` (SL distance) is too small for the estimated execution cost. */
+function isRiskTooSmallForCosts(symbol, price, risk) {
+  const cost = getEstimatedRoundTripCostPerUnit(symbol, price);
+  return cost > 0 && risk < cost / MAX_COST_SHARE_OF_RISK;
+}
+
 /* ================= STRATEGY 2: STOP LOSS HUNT ================= */
 let stopLossHuntEnabled = false;         /* master toggle */
 let stopLossHuntHistory = [];            /* alert history */
@@ -4669,7 +4690,7 @@ function gridV2_manageOpenSignal(signal, candle, idx) {
   }
   if (Math.abs(signal.totalProfit) >= settings.maxTradeLoss && signal.totalProfit < 0) {
     gridV2_closeAll(signal, candle.close);
-    gridV2_finalizeSignal(signal, "LOSS", candle.close, idx, "Max trade loss reached");
+    gridV2_finalizeSignal(signal, "LOSS", candle.close, idx, GRID_V2_CAP_CLOSE_REASON);
     return true;
   }
   if ((idx - signal.candleIdx) >= settings.maxDurationBars) {
@@ -27162,6 +27183,7 @@ function detectLiquiditySweep() {
 
   /* Reject stops too tight to absorb spread/slippage */
   if (risk < atr * LIQUIDITY_SWEEP_MIN_SL_ATR) return null;
+  if (isRiskTooSmallForCosts(getActiveSymbol(), entry, risk)) return null;
 
   /* R:R target — profit-optimized per symbol type */
   const rrTarget = _profParams.rrLiquiditySweep;
@@ -27364,6 +27386,7 @@ function detectStopLossHunt() {
         const sl = c.low - tolerance * 0.5 * _profParams.slBufferMult;
         const risk = Math.abs(entry - sl);
         if (risk < atr * SLH_MIN_SL_ATR) continue;
+        if (isRiskTooSmallForCosts(getActiveSymbol(), entry, risk)) continue;
         const tp = entry + risk * _profParams.rrStopLossHunt;
 
         return {
@@ -27385,6 +27408,7 @@ function detectStopLossHunt() {
         const sl = c.high + tolerance * 0.5 * _profParams.slBufferMult;
         const risk = Math.abs(entry - sl);
         if (risk < atr * SLH_MIN_SL_ATR) continue;
+        if (isRiskTooSmallForCosts(getActiveSymbol(), entry, risk)) continue;
         const tp = entry - risk * _profParams.rrStopLossHunt;
 
         return {
@@ -29569,6 +29593,58 @@ function applyBacktestCosts(entry, exit, dir, lots, costs) {
   return { effEntry, effExit, commission };
 }
 
+/** True when a harvested trade is a Grid Scalper V2 basket with leg-level fills. */
+function _btIsGridBasket(sig) {
+  return !!sig && Number.isFinite(sig.closedProfit) && Array.isArray(sig.gridFills) && sig.gridFills.length > 0
+    && Number.isFinite(sig.gridLotSize) && sig.gridLotSize > 0;
+}
+
+/**
+ * Planned worst-case risk of a Grid Scalper V2 basket per 1.0 lot: every grid
+ * level filled (each `gridSpacing` closer to the stop than the previous one)
+ * and the whole basket stopped at the ORIGINAL stop. Sizing against this
+ * figure (rather than the first leg alone) keeps Risk % honest for a strategy
+ * that scales in while under water. Returns 0 when the stop is undefined.
+ */
+function _btGridPlannedRiskPerLot(sig) {
+  const riskStop = Number.isFinite(sig.initialStopLoss) ? sig.initialStopLoss : +sig.sl;
+  const first = Math.abs(+sig.entry - riskStop);
+  if (!(first > 0)) return 0;
+  const spacing = +sig.gridSpacing;
+  const levels = Math.max(1, Math.round(+sig.gridMaxTrades) || 1);
+  let total = 0;
+  for (let k = 0; k < levels; k++) {
+    const d = k === 0 ? first : (Number.isFinite(spacing) && spacing > 0 ? first - k * spacing : 0);
+    if (d <= 0) break;
+    total += d;
+  }
+  return total;
+}
+
+/* Grid Scalper V2's max-trade-loss cap (gridV2_manageOpenSignal) is a fixed
+   currency amount evaluated at the configured lot, so a basket it closed is
+   not lot-linear: at a different lot the cap would have fired elsewhere (or
+   not at all). Such baskets stay at their replayed fixed lot in Risk % mode. */
+const GRID_V2_CAP_CLOSE_REASON = "Max trade loss reached";
+function _btGridBasketIsLotLinear(sig) {
+  return sig.gridCloseReason !== GRID_V2_CAP_CLOSE_REASON;
+}
+
+/**
+ * Grid Scalper V2 replays its legs at the strategy's configured lot size and
+ * reports a pre-computed `closedProfit`. Both the frictionless P&L and the
+ * cost model are linear in the lot, so Risk % mode is honoured by rescaling
+ * the basket to the lot that puts `riskPercent` of `balance` at planned risk.
+ * Returns the lot to price the basket at (the recorded lot in Lot Size mode).
+ */
+function _btGridLotForSizing(sig, balance, cfg) {
+  if (cfg.sizingMode !== "risk") return sig.gridLotSize;
+  if (!_btGridBasketIsLotLinear(sig)) return sig.gridLotSize;
+  const riskPerLot = _btGridPlannedRiskPerLot(sig);
+  if (!(riskPerLot > 0)) return sig.gridLotSize;
+  return (balance * (+cfg.riskPercent || 0) / 100) / riskPerLot;
+}
+
 /**
  * Walk the harvested trades in chronological order and build the full metric
  * set: balance-compounded P&L, win rate, profit factor, drawdown, expectancy,
@@ -29603,19 +29679,26 @@ function computeBacktestMetrics(trades, cfg) {
 
     /* Use strategy-specific realized P&L if available (e.g., Grid Scalper V2) */
     let pnl, units, grossPnl, cost = 0, effEntry = entry, effExit = exit;
+    let gridLot = null, gridRiskPerLot = null;
     if (Number.isFinite(sig.closedProfit)) {
-      grossPnl = sig.closedProfit;
+      const isBasket = _btIsGridBasket(sig);
+      /* In Risk % mode the basket is rescaled to a risk-derived lot (see
+         _btGridLotForSizing); P&L and costs below are all linear in the lot. */
+      gridLot = isBasket ? _btGridLotForSizing(sig, balance, cfg) : sig.gridLotSize;
+      gridRiskPerLot = isBasket && _btGridBasketIsLotLinear(sig) ? _btGridPlannedRiskPerLot(sig) : null;
+      const lotScale = isBasket && sig.gridLotSize > 0 ? gridLot / sig.gridLotSize : 1;
+      grossPnl = sig.closedProfit * lotScale;
       units = 0; /* P&L is pre-computed; units don't apply */
-      if (costs.enabled && Array.isArray(sig.gridFills) && sig.gridFills.length && Number.isFinite(sig.gridLotSize)) {
+      if (costs.enabled && isBasket) {
         /* Grid Scalper V2 realizes P&L leg-by-leg via partial exits (see
            gridV2_realizeFraction()/gridV2_closeAll()); apply the cost model to
            each leg's own entry/exit/volume instead of the frictionless total. */
         let gridCost = 0;
         for (const fill of sig.gridFills) {
-          const lots = contractSize > 0 ? (fill.qty * sig.gridLotSize) / contractSize : 0;
+          const lots = contractSize > 0 ? (fill.qty * gridLot) / contractSize : 0;
           const c = applyBacktestCosts(fill.entry, fill.exit, sig.dir, lots, costs);
           const sign = backtestDirSign(sig.dir);
-          const fillUnits = sig.gridLotSize * fill.qty;
+          const fillUnits = gridLot * fill.qty;
           const frictionless = sign * (fill.exit - fill.entry) * fillUnits;
           const net = sign * (c.effExit - c.effEntry) * fillUnits - c.commission;
           gridCost += frictionless - net;
@@ -29665,7 +29748,7 @@ function computeBacktestMetrics(trades, cfg) {
 
     /* Net R-multiple after costs: realised move (incl. cost drag) / initial risk. */
     let rMultiple = null;
-    if (Number.isFinite(sig.closedProfit) && Array.isArray(sig.gridFills) && sig.gridFills.length && Number.isFinite(sig.gridLotSize) && sig.gridLotSize > 0) {
+    if (gridLot != null && _btIsGridBasket(sig)) {
       /* Grid baskets add legs at different prices and move `sl` to
          breakeven once in profit, so the first-entry/final-stop risk
          distance (riskDist above) misstates the money actually at risk.
@@ -29679,7 +29762,7 @@ function computeBacktestMetrics(trades, cfg) {
       const riskStop = Number.isFinite(sig.initialStopLoss) ? sig.initialStopLoss : sl;
       let legRisk = 0;
       for (const fill of sig.gridFills) {
-        legRisk += Math.abs(fill.entry - riskStop) * fill.qty * sig.gridLotSize;
+        legRisk += Math.abs(fill.entry - riskStop) * fill.qty * gridLot;
       }
       if (legRisk > 0) {
         rMultiple = +(pnl / legRisk).toFixed(3);
@@ -29699,6 +29782,12 @@ function computeBacktestMetrics(trades, cfg) {
       units: +units.toFixed(6), pnl: +pnl.toFixed(4), grossPnl: +grossPnl.toFixed(4), cost: +cost.toFixed(4),
       balance: +balance.toFixed(4),
       rMultiple,
+      /* Grid baskets: per-lot figures so the portfolio aggregate can re-size
+         the basket against the combined balance (see _btAggregateStrategyResults). */
+      gridLot: gridLot != null && gridLot > 0 ? +gridLot.toFixed(8) : null,
+      gridPnlPerLot: gridLot != null && gridLot > 0 ? pnl / gridLot : null,
+      gridCostPerLot: gridLot != null && gridLot > 0 ? cost / gridLot : null,
+      gridRiskPerLot: gridRiskPerLot != null && gridRiskPerLot > 0 ? gridRiskPerLot : null,
       partialTpHit: sig.partialTpHit === true,
       trailingUsed: Number.isFinite(sig.trailingSL),
       breakeven: sig._breakeven === true,
@@ -29803,6 +29892,9 @@ function _btHarvest(strategy, sink, candle) {
       closedProfit: Number.isFinite(s.closedProfit) ? s.closedProfit : null,
       gridLotSize: Number.isFinite(s.lotSize) ? s.lotSize : null,
       gridFills: Array.isArray(s.fills) ? s.fills.slice() : null,
+      gridSpacing: Number.isFinite(s.gridSpacing) ? s.gridSpacing : null,
+      gridMaxTrades: Number.isFinite(s.maxTrades) ? s.maxTrades : null,
+      gridCloseReason: typeof s.closeReason === "string" ? s.closeReason : null,
       initialStopLoss: Number.isFinite(s.initialStopLoss) ? s.initialStopLoss : null,
       epoch: s.epoch || null,
       exitEpoch: candle ? candle.epoch : null,
@@ -30119,6 +30211,9 @@ async function _btReplayStrategy(strategy, data, fromEpoch, onProgress, opposite
           closedProfit: Number.isFinite(s.closedProfit) ? s.closedProfit : null,
           gridLotSize: Number.isFinite(s.lotSize) ? s.lotSize : null,
           gridFills: Array.isArray(s.fills) ? s.fills.slice() : null,
+          gridSpacing: Number.isFinite(s.gridSpacing) ? s.gridSpacing : null,
+          gridMaxTrades: Number.isFinite(s.maxTrades) ? s.maxTrades : null,
+          gridCloseReason: typeof s.closeReason === "string" ? s.closeReason : null,
           initialStopLoss: Number.isFinite(s.initialStopLoss) ? s.initialStopLoss : null,
           epoch: s.epoch || null,
           exitEpoch: data.length > 0 ? data[data.length - 1].epoch : null
@@ -30266,7 +30361,14 @@ function _btAggregateStrategyResults(rows, initialBalance, cfg) {
     
     /* In risk-percent mode with configuration available, recalculate P&L against
        the combined account balance at entry time, not the per-symbol balance. */
-    if (cfg && cfg.sizingMode === "risk" && !Number.isNaN(t.rMultiple) && Number.isFinite(t.entry) && Number.isFinite(t.exit)) {
+    if (cfg && cfg.sizingMode === "risk" && Number.isFinite(t.gridRiskPerLot) && Number.isFinite(t.gridPnlPerLot)) {
+      /* Grid Scalper V2 basket: entry/exit describe only the first leg, so
+         re-size via the per-lot figures recorded by computeBacktestMetrics(). */
+      const lot = (balance * (+cfg.riskPercent || 0) / 100) / t.gridRiskPerLot;
+      pnl = t.gridPnlPerLot * lot;
+      t.cost = Number.isFinite(t.gridCostPerLot) ? t.gridCostPerLot * lot : 0;
+      t.gridLot = lot;
+    } else if (cfg && cfg.sizingMode === "risk" && !Number.isNaN(t.rMultiple) && Number.isFinite(t.entry) && Number.isFinite(t.exit)) {
       const riskDist = Number.isFinite(t.sl) ? Math.abs(t.entry - t.sl) : 0;
       if (riskDist > 0 && Number.isFinite(cfg.riskPercent)) {
         const riskUnits = (balance * (+cfg.riskPercent || 0) / 100) / riskDist;
@@ -30478,18 +30580,11 @@ async function runStrategyBacktest(cfg) {
         .map(getBacktestStrategy).filter(Boolean);
   if (requested.length === 0) throw new Error("Select at least one strategy.");
 
-  /* Grid Scalper V2 uses fixed lot sizing and cannot honor risk % mode. In a
-     multi-strategy run it is skipped so the other strategies still run; on
-     its own there is nothing left to test, so the run is rejected. */
+  /* Grid Scalper V2 replays its legs at its configured fixed lot; in Risk %
+     mode computeBacktestMetrics() rescales each basket to a risk-derived lot
+     (P&L and costs are linear in the lot), so it runs alongside every other
+     strategy instead of being skipped. */
   const skippedStrategies = [];
-  if (sizingMode === "risk" && requested.some(s => s.id === "grid_scalper_v2")) {
-    if (requested.length === 1) {
-      throw new Error("Grid Scalper V2 uses fixed lot sizing and cannot be run in Risk % mode. Select Lot Size or disable Grid Scalper V2.");
-    }
-    requested = requested.filter(s => s.id !== "grid_scalper_v2");
-    skippedStrategies.push({ strategyId: "grid_scalper_v2", reason: "fixed lot sizing — not supported in Risk % mode" });
-    addLog("⚠ Backtest skipped Grid Scalper V2 — it uses fixed lot sizing and cannot run in Risk % mode.");
-  }
 
   const oosSplitPct = Number.isFinite(+cfg.oosSplitPct) ? Math.min(90, Math.max(0, +cfg.oosSplitPct)) : 0;
   const oosSplitEpoch = oosSplitPct > 0 ? Math.floor(endSec - (endSec - startSec) * oosSplitPct / 100) : null;
@@ -30694,6 +30789,9 @@ async function runStrategyBacktest(cfg) {
        during the replay; redraw everything from the restored live state so no
        backtest trade is left visible as if it were real. */
     _btRefreshLiveUI();
+    /* Now that the live globals are back, let multi-panel feeds catch up on
+       the candles/ticks that were parked while the replay ran. */
+    if (typeof _btFlushDeferredPanelFeeds === "function") _btFlushDeferredPanelFeeds();
   }
 }
 
@@ -33441,6 +33539,43 @@ function updateStrategyBadges() {
 const MULTI_MAX_PANELS = 90;
 const multiPanels = new Map();   /* symbol → panel object */
 
+/* Multi-panel feed messages that arrived while a backtest owned the chart
+   globals are parked here per panel (see panelWs.onmessage) and replayed by
+   _btFlushDeferredPanelFeeds() once the run ends. */
+const BT_PANEL_DEFER_MAX_TICKS = 6000;   /* ≈ 100 min of 1 s OHLC updates per panel */
+
+function _btDeferPanelFeedMessage(p, msg, raw) {
+  if (!p._btDeferred) p._btDeferred = [];
+  p._lastDataTs = Date.now();   /* the feed is alive — keep the stream watchdog quiet */
+  if (msg.candles) {
+    /* A fresh history batch supersedes every older buffered update. */
+    p._btDeferred = [raw];
+    return;
+  }
+  if (!(msg.ohlc && typeof msg.ohlc === "object")) return;
+  p._btDeferred.push(raw);
+  if (p._btDeferred.length > BT_PANEL_DEFER_MAX_TICKS) {
+    /* Drop the oldest tick but never a buffered history batch at the head. */
+    let first = null;
+    try { first = JSON.parse(p._btDeferred[0]); } catch (_) { /* ignore */ }
+    p._btDeferred.splice(first && first.candles ? 1 : 0, 1);
+  }
+}
+
+function _btFlushDeferredPanelFeeds() {
+  for (const p of multiPanels.values()) {
+    const queued = p._btDeferred;
+    p._btDeferred = null;
+    if (!Array.isArray(queued) || queued.length === 0) continue;
+    const ws = p.ws;
+    if (!ws || typeof ws.onmessage !== "function") continue;
+    for (const raw of queued) {
+      if (p.ws !== ws) break;   /* panel reconnected meanwhile — stale buffer */
+      try { ws.onmessage({ data: raw }); } catch (e) { addLog(`[Multi] ${p.symbol} deferred feed replay error: ${e.message}`); }
+    }
+  }
+}
+
 /* ---- Batched rendering for multi-panel performance ---- */
 const _dirtyPanels = new Set();          /* panels needing mini-chart redraw */
 let _rafScheduled = false;               /* whether a rAF callback is pending  */
@@ -34402,6 +34537,19 @@ function connectPanel(p) {
     if (handleAutoTradeMessage(msg, panelWs)) {
       /* Still need to save panel state even for non-candle messages,
          since _multiPanelProcessing is not set for these */
+      return;
+    }
+
+    /* A running backtest owns the chart globals (candles, strategy histories,
+       indicator arrays). activatePanel()/savePanel() below swap those globals
+       for this panel's live state and leave them swapped, so handling a feed
+       message while the replay is yielding to the event loop would splice live
+       candles (different symbol, current date) into the replay series —
+       exploding ATR/stops and harvesting live signals as replay trades — and
+       write replay candles back into this panel. Defer the message instead;
+       _btFlushDeferredPanelFeeds() replays the buffer once the run ends. */
+    if (backtestEngineRunning) {
+      _btDeferPanelFeedMessage(p, msg, evt.data);
       return;
     }
 
