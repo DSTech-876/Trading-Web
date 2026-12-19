@@ -44,6 +44,7 @@ const EXPORTED = [
   '_btRestoreStrategyState', '_btNum', '_btPF',
   'normalizeBacktestCosts', 'getDefaultBacktestCosts', 'applyBacktestCosts',
   '_btIsGridBasket', '_btGridPlannedRiskPerLot', '_btGridLotForSizing', '_btGridBasketIsLotLinear',
+  '_btGridBasketLotForSizing', '_btGridBasketCapWouldBreach',
   'getMarketType', 'getMarketTypeLabel', 'getBacktestSymbolUniverse',
   'resolveBacktestSymbols', '_btAggregateStrategyResults',
   '_btMirrorBothHit', '_btMirrorOppositeTrade',

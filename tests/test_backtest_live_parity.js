@@ -304,9 +304,26 @@ test('grid basket P&L is rescaled to the risk-% lot against the planned worst-ca
   const cappedM = sb.computeBacktestMetrics([capped], Object.assign({ sizingMode: 'risk', riskPercent: 1 }, base));
   assert.ok(Math.abs(cappedM.netProfit + 0.4) < 1e-9, 'cap-closed basket is not rescaled');
   assert.equal(cappedM.trades[0].gridRiskPerLot, null);
+  /* a basket that closed normally (not via the cap) at the recorded lot can
+     still be unsafe to rescale: if its worst floating loss, scaled to the
+     risk-derived lot, would have tripped the fixed-currency cap, it must
+     stay at its replayed lot too — the cap would have force-closed it
+     before it ever reached its recorded win. */
+  const nearCap = Object.assign({}, basket, {
+    gridWorstFloatingLoss: -0.8, gridMaxTradeLossCap: 40
+    /* at expectedLot ≈ 0.556 the lot scale is ~55.6x → |−0.8| × 55.6 ≈ 44.4 ≥ 40 */
+  });
+  const nearCapM = sb.computeBacktestMetrics([nearCap], Object.assign({ sizingMode: 'risk', riskPercent: 1 }, base));
+  assert.ok(Math.abs(nearCapM.netProfit - 0.05) < 1e-9, 'rescale that would breach the cap keeps the replayed P&L');
+  assert.equal(nearCapM.trades[0].gridRiskPerLot, null);
   /* portfolio aggregate re-sizes against the combined balance too */
   const agg = sb._btAggregateStrategyResults([{ symbol: 'R_75', trades: riskM.trades }], 2000, Object.assign({ sizingMode: 'risk', riskPercent: 1 }, base));
   assert.ok(Math.abs(agg.netProfit - 0.05 * ((2000 * 0.01 / 18) / 0.01)) < 1e-9);
+  /* the aggregate must not fall through to single-leg Risk % sizing for a
+     capped basket either — that path reads "dir" as BULL/BEAR, mistakes the
+     basket's "BUY" for a short, and would invert this loss into a profit. */
+  const cappedAgg = sb._btAggregateStrategyResults([{ symbol: 'R_75', trades: cappedM.trades }], 2000, Object.assign({ sizingMode: 'risk', riskPercent: 1 }, base));
+  assert.ok(Math.abs(cappedAgg.netProfit + 0.4) < 1e-9, 'aggregate keeps the capped basket at its replayed loss, not an inverted profit');
 });
 
 test('multi-panel feed messages are deferred while a backtest owns the chart globals, then replayed', () => {
