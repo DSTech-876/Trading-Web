@@ -166,7 +166,9 @@ test('same-candle SL/TP hits are flagged ambiguous and resolved by the shared ti
 });
 
 test('backtest honours cfg.tieRule for the run and restores the live setting afterwards', async () => {
-  const data = syntheticCandles(2500, { seed: 5 });
+  /* periodic wide-range spikes guarantee candles that span both SL and TP */
+  const data = syntheticCandles(2500, { seed: 5 })
+    .map((c, i) => (i % 25 === 0 ? Object.assign({}, c, { high: c.high + 20, low: c.low - 20 }) : c));
   const sb = loadIndicator();
   sb.setSlTpTieRule('conservative');
   const cons = await runBacktest(sb, data, 'liquidity_sweep', { tieRule: 'conservative' });
@@ -252,4 +254,27 @@ test('report exposes expectancy in R, payoff ratio and cost totals so win-rate a
   assert.ok(Number.isFinite(r.totalCost));
   assert.ok(Number.isFinite(r.avgWin) && Number.isFinite(r.avgLoss));
   assert.equal(r.tieRule, 'conservative');
+});
+
+test('liquidity sweep stop sits beyond the sweep wick and tight-stop setups are skipped', () => {
+  const sb = loadIndicator();
+  const detect = (sweep) => plain(vm.runInContext(`
+    liquiditySweepEnabled = true; liquiditySweepHistory = []; lastLiquiditySweepIdx = -999;
+    emaFast = []; emaSlow = []; atrValue = 10; _multiPanelProcessing = 'R_75';
+    candles = [{ open: 100, high: 105, low: 95, close: 100, epoch: 1 }, { open: 100, high: 104, low: 96, close: 100, epoch: 2 }, ${JSON.stringify(sweep)}];
+    detectLiquiditySweep();`, sb));
+  const sig = detect({ open: 97, high: 99, low: 88, close: 98, epoch: 3 });
+  assert.equal(sig.dir, 'BULL');
+  assert.ok(sig.sl < 88, `SL ${sig.sl} must be below the sweep low, not at the range edge`);
+  assert.equal(detect({ open: 97.5, high: 97.9, low: 95.5, close: 97.8, epoch: 3 }), null, 'risk below the ATR floor is rejected');
+});
+
+test('Risk % mode skips Grid Scalper V2 in multi-strategy runs but rejects it on its own', async () => {
+  const data = syntheticCandles(300, { seed: 2 });
+  const sb = loadIndicator();
+  const risk = { sizingMode: 'risk', riskPercent: 1 };
+  const report = await runBacktest(sb, data, ['live_scalp', 'grid_scalper_v2'], risk);
+  assert.deepEqual(plain(report.results.map(r => r.strategyId)), ['live_scalp']);
+  assert.equal(report.config.skippedStrategies[0].strategyId, 'grid_scalper_v2');
+  await assert.rejects(runBacktest(sb, data, 'grid_scalper_v2', risk), /fixed lot sizing/);
 });

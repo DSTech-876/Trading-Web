@@ -3705,7 +3705,10 @@ let liquiditySweepEnabled = false;       /* master toggle */
 let liquiditySweepHistory = [];          /* alert history */
 const LIQUIDITY_SWEEP_MAX_HISTORY = 30;
 const LIQUIDITY_SWEEP_COOLDOWN = 10;     /* min candles between alerts (raised from 3 for 1s markets) */
-const LIQUIDITY_SWEEP_MAX_SL_ATR = 1.5;  /* max SL distance as ATR multiple — caps runaway risk */
+const LIQUIDITY_SWEEP_MAX_SL_ATR = 2.0;  /* max SL distance as ATR multiple — caps runaway risk */
+/* Min SL distance as ATR multiple. Spread/slippage is a fixed cost per trade,
+   so tiny stops turn it into a large fraction of risk; skip those setups. */
+const LIQUIDITY_SWEEP_MIN_SL_ATR = 0.5;
 let lastLiquiditySweepIdx = -999;
 
 /* ================= STRATEGY 2: STOP LOSS HUNT ================= */
@@ -3716,6 +3719,7 @@ const STOP_LOSS_HUNT_COOLDOWN = 8;       /* raised from 3 for 1s markets */
 const SLH_KEY_LEVEL_TOUCHES = 3;        /* min touches to define key S/R level */
 const SLH_LEVEL_LOOKBACK = 50;          /* candles to scan for S/R */
 const SLH_LEVEL_TOLERANCE_PCT = 0.001;  /* 0.1% tolerance for level matching */
+const SLH_MIN_SL_ATR = 1.0;             /* skip hunts whose stop is too tight to absorb execution costs */
 let lastStopLossHuntIdx = -999;
 
 /* ================= STRATEGY 3: FAILED PIN BAR (Fear/Greed) ================= */
@@ -11794,7 +11798,9 @@ let liveScalpEnabled = false;       /* master toggle */
 let liveScalpMinConf = 3;           /* min confluence out of 7 to show alert */
 let liveScalpHistory = [];          /* recent scalp alerts: { dir, price, sl, tp, conf, reasons[], epoch, candleIdx } */
 const LIVE_SCALP_MAX_HISTORY = 30;
-const LIVE_SCALP_COOLDOWN_CANDLES = 3;  /* min candles between consecutive scalp alerts */
+const LIVE_SCALP_COOLDOWN_CANDLES = 6;  /* min candles between consecutive scalp alerts (fewer trades → less cost drag) */
+const LIVE_SCALP_SL_ATR = 1.5;          /* scalp SL distance in ATR */
+const LIVE_SCALP_TP_ATR = 2.0;          /* scalp TP distance in ATR (1.33:1 R:R) */
 let lastScalpCandleIdx = -999;
 
 /**
@@ -11918,8 +11924,10 @@ function detectLiveScalp() {
   /* ---- Compute entry / SL / TP using ATR ---- */
   const entry = c.close;
   const atr = atrVal > 0 ? atrVal : range;
-  const slDist = atr * 0.75;  /* tight scalp SL: 0.75× ATR */
-  const tpDist = atr * 1.0;   /* quick TP: 1× ATR → 1.33:1 R:R (1.0/0.75) */
+  /* Same 1.33:1 R:R as before, but 2× wider: at 0.75× ATR the fixed spread +
+     slippage per trade consumed ~14% of the risk on volatility indices. */
+  const slDist = atr * LIVE_SCALP_SL_ATR;
+  const tpDist = atr * LIVE_SCALP_TP_ATR;
 
   const sl = dir === "BULL" ? entry - slDist : entry + slDist;
   const tp = dir === "BULL" ? entry + tpDist : entry - tpDist;
@@ -27136,18 +27144,10 @@ function detectLiquiditySweep() {
   const atr = atrValue > 0 ? atrValue : rangeSize;
   const _profParams = getStrategyProfitParams();
 
-  /* SL: pick the closer-to-entry reference (tighter stop) from range vs sweep candle */
+  /* SL goes beyond the sweep wick (the liquidity grab extreme). A stop at the
+     range edge sits inside the swept zone, so ordinary noise stopped trades out. */
   const slBuffer = atr * 0.1 * _profParams.slBufferMult;
-  let sl;
-  if (dir === "BULL") {
-    /* For BULL: SL is below entry. Higher value = closer to entry = tighter.
-       sweepCandle.low < rangeLow (by definition), so Math.max picks rangeLow. */
-    sl = Math.max(rangeLow, sweepCandle.low) - slBuffer;
-  } else {
-    /* For BEAR: SL is above entry. Lower value = closer to entry = tighter.
-       sweepCandle.high > rangeHigh (by definition), so Math.min picks rangeHigh. */
-    sl = Math.min(rangeHigh, sweepCandle.high) + slBuffer;
-  }
+  const sl = dir === "BULL" ? sweepCandle.low - slBuffer : sweepCandle.high + slBuffer;
 
   const risk = Math.abs(entry - sl);
 
@@ -27160,8 +27160,8 @@ function detectLiquiditySweep() {
   const maxRisk = atr * LIQUIDITY_SWEEP_MAX_SL_ATR;
   if (risk > maxRisk) return null;
 
-  /* Reject if risk is negligible (likely noise) */
-  if (risk < atr * 0.05) return null;
+  /* Reject stops too tight to absorb spread/slippage */
+  if (risk < atr * LIQUIDITY_SWEEP_MIN_SL_ATR) return null;
 
   /* R:R target — profit-optimized per symbol type */
   const rrTarget = _profParams.rrLiquiditySweep;
@@ -27363,6 +27363,7 @@ function detectStopLossHunt() {
         const entry = c.close;
         const sl = c.low - tolerance * 0.5 * _profParams.slBufferMult;
         const risk = Math.abs(entry - sl);
+        if (risk < atr * SLH_MIN_SL_ATR) continue;
         const tp = entry + risk * _profParams.rrStopLossHunt;
 
         return {
@@ -27383,6 +27384,7 @@ function detectStopLossHunt() {
         const entry = c.close;
         const sl = c.high + tolerance * 0.5 * _profParams.slBufferMult;
         const risk = Math.abs(entry - sl);
+        if (risk < atr * SLH_MIN_SL_ATR) continue;
         const tp = entry - risk * _profParams.rrStopLossHunt;
 
         return {
@@ -30470,15 +30472,23 @@ async function runStrategyBacktest(cfg) {
   if (sizingMode === "risk" && !(+cfg.riskPercent > 0)) throw new Error("Risk % must be greater than zero.");
   if (sizingMode === "lot"  && !(+cfg.lotSize > 0))     throw new Error("Lot size must be greater than zero.");
 
-  const requested = cfg.strategyId === "ALL" || cfg.strategyId == null
+  let requested = cfg.strategyId === "ALL" || cfg.strategyId == null
     ? getBacktestStrategies()
     : (Array.isArray(cfg.strategyId) ? cfg.strategyId : [cfg.strategyId])
         .map(getBacktestStrategy).filter(Boolean);
   if (requested.length === 0) throw new Error("Select at least one strategy.");
 
-  /* Grid Scalper V2 uses fixed lot sizing and cannot honor risk % mode. */
+  /* Grid Scalper V2 uses fixed lot sizing and cannot honor risk % mode. In a
+     multi-strategy run it is skipped so the other strategies still run; on
+     its own there is nothing left to test, so the run is rejected. */
+  const skippedStrategies = [];
   if (sizingMode === "risk" && requested.some(s => s.id === "grid_scalper_v2")) {
-    throw new Error("Grid Scalper V2 uses fixed lot sizing and cannot be run in Risk % mode. Select Lot Size or disable Grid Scalper V2.");
+    if (requested.length === 1) {
+      throw new Error("Grid Scalper V2 uses fixed lot sizing and cannot be run in Risk % mode. Select Lot Size or disable Grid Scalper V2.");
+    }
+    requested = requested.filter(s => s.id !== "grid_scalper_v2");
+    skippedStrategies.push({ strategyId: "grid_scalper_v2", reason: "fixed lot sizing — not supported in Risk % mode" });
+    addLog("⚠ Backtest skipped Grid Scalper V2 — it uses fixed lot sizing and cannot run in Risk % mode.");
   }
 
   const oosSplitPct = Number.isFinite(+cfg.oosSplitPct) ? Math.min(90, Math.max(0, +cfg.oosSplitPct)) : 0;
@@ -30660,7 +30670,8 @@ async function runStrategyBacktest(cfg) {
         oosSplitEpoch,
         dataSource: injectedCandles ? "injected" : (historyLoader === backtestFetchHistory ? "deriv_ws" : "custom"),
         settings: firstSettings,
-        settingsBySymbol
+        settingsBySymbol,
+        skippedStrategies
       },
       candlesLoaded,
       perSymbol,
