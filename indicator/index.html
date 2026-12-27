@@ -549,6 +549,8 @@
             <label class="toggle-row toggle-row-sub2"><input type="checkbox" id="autoTradeOrbOppositeToggle" /> 🔄 Opposite Mode</label>
             <label class="toggle-row toggle-row-sub"><input type="checkbox" id="autoTradeCrtTbsToggle" checked /> 🐢 CRT+TBS</label>
             <label class="toggle-row toggle-row-sub2"><input type="checkbox" id="autoTradeCrtTbsOppositeToggle" /> 🔄 Opposite Mode</label>
+            <label class="toggle-row toggle-row-sub"><input type="checkbox" id="autoTradeSmartStructureRetestToggle" checked /> 🏛️ Smart Structure Retest</label>
+            <label class="toggle-row toggle-row-sub2"><input type="checkbox" id="autoTradeSmartStructureRetestOppositeToggle" /> 🔄 Opposite Mode</label>
             <p class="hint" style="margin-bottom:10px;">Each strategy's Opposite Mode reverses only that strategy's signal direction — if it says BUY, place SELL and vice versa.</p>
 
 
@@ -812,6 +814,24 @@
                 </label>
                 <p class="hint" style="margin-top:2px;margin-bottom:6px;">CRT: HTF candle range manipulation → LTF Turtle Body Soup entry + Model #1 displacement confirmation.</p>
                 <label class="toggle-row toggle-row-sub" style="margin-left:18px;"><input type="checkbox" id="crtTbsStrictToggle" checked /> 🔒 Strict TBS (body close required)</label>
+
+                <label class="strat-enable-row">
+                  <input type="checkbox" id="smartStructureRetestToggle" />
+                  <span class="strat-enable-icon">🏛️</span>
+                  <span class="strat-enable-name">Smart Structure Retest</span>
+                  <span class="strat-enable-badge off" id="stratBadge-smartStructureRetest">OFF</span>
+                </label>
+                <p class="hint" style="grid-column:1 / -1;margin:2px 0 6px 36px;">Closed-candle M15 structure with the selected chart timeframe for entries (M5 recommended). Modules can run independently; every entry needs a confirmed retest/rejection.</p>
+                <label class="toggle-row toggle-row-sub" style="grid-column:1 / -1;margin-left:18px;"><input type="checkbox" id="smartStructureSupplyDemandToggle" checked /> 🟩 Supply / demand retests</label>
+                <label class="toggle-row toggle-row-sub" style="grid-column:1 / -1;margin-left:18px;"><input type="checkbox" id="smartStructureBreakRetestToggle" checked /> 🔁 Break and retest</label>
+                <label class="toggle-row toggle-row-sub" style="grid-column:1 / -1;margin-left:18px;"><input type="checkbox" id="smartStructureLiquiditySweepToggle" checked /> 🌊 Liquidity sweep reversal</label>
+                <div style="grid-column:1 / -1;margin-left:36px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+                  <label class="toggle-row"><input type="checkbox" id="smartStructureEmaFilterToggle" /> EMA trend filter</label>
+                  <label class="toggle-row"><input type="checkbox" id="smartStructureAdxFilterToggle" /> ADX filter</label>
+                  <label class="hint">Minimum R:R <input type="number" id="smartStructureMinRRInput" min="1.5" max="5" step="0.1" value="1.5" style="width:64px;" /></label>
+                  <label class="hint">SL buffer (ATR) <input type="number" id="smartStructureStopBufferInput" min="0" max="2" step="0.05" value="0.2" style="width:64px;" /></label>
+                  <label class="hint">Setup expiry (entry candles) <input type="number" id="smartStructureExpiryInput" min="3" max="100" step="1" value="18" style="width:64px;" /></label>
+                </div>
 
               </div>
             </div>
@@ -1269,6 +1289,11 @@
               <p class="param-group-title">🧱 Breaker Block Alerts</p>
               <ul id="breakerBlockAlertList" class="scalp-alert-list"></ul>
               <span id="breakerBlockAlertCount" style="display:none;">0</span>
+
+              <hr class="param-divider" />
+              <p class="param-group-title">🏛️ Smart Structure Retest Alerts</p>
+              <ul id="smartStructureRetestAlertList" class="scalp-alert-list"></ul>
+              <span id="smartStructureRetestAlertCount" style="display:none;">0</span>
 
               <hr class="param-divider" />
               <p class="param-group-title">🎯 OTE Golden Pocket Alerts</p>
@@ -2060,6 +2085,7 @@
               <div id="stratWR_po3_4h" class="strat-wr-row" data-label="🕓 4H PO3"></div>
               <div id="stratWR_breakerBlock" class="strat-wr-row" data-label="🧱 Breaker Block"></div>
               <div id="stratWR_oteGoldenPocket" class="strat-wr-row" data-label="🎯 OTE Golden Pocket"></div>
+              <div id="stratWR_smartStructureRetest" class="strat-wr-row" data-label="🏛️ Smart Structure"></div>
             </div>
           </section>
 
@@ -2474,6 +2500,7 @@
 <script src="adaptive-schema.js"></script>
 <script src="adaptive-engine.js"></script>
 <script src="adaptive-intelligence.js"></script>
+<script src="SmartStructureRetestStrategy.js"></script>
 <script src="TradeOutcomeService.js"></script>
 <script src="OppositeTradeTracker.js"></script>
 <script src="PostSLRecoveryAnalyzer.js"></script>

@@ -1150,7 +1150,9 @@ const STRATEGY_DISPLAY_LABELS = Object.freeze({
   breaker_block: "Breaker Block",
   ote_golden_pocket: "OTE Golden Pocket",
   crt_tbs: "CRT TBS",
-  live_scalp: "Live Scalp"
+  live_scalp: "Live Scalp",
+  smart_structure_retest: "Smart Structure Retest",
+  smartStructureRetest: "Smart Structure Retest"
 });
 
 function resolveStrategyDisplayLabel(typeOrKey, fallback = "Strategy") {
@@ -1184,7 +1186,8 @@ const STRATEGY_TYPE_TO_OPPOSITE_KEY = Object.freeze({
   breaker_block: "breaker_block",
   orb: "orb",
   crt_tbs: "crt_tbs",
-  ote_golden_pocket: "oteGoldenPocket"
+  ote_golden_pocket: "oteGoldenPocket",
+  smart_structure_retest: "smartStructureRetest"
 });
 
 /* UI checkbox ids for each per-strategy Opposite Mode sub-toggle, keyed by
@@ -1208,7 +1211,8 @@ const STRATEGY_OPPOSITE_TOGGLE_REFS = Object.freeze({
   breaker_block:  "autoTradeBreakerBlockOppositeToggle",
   orb:            "autoTradeOrbOppositeToggle",
   crt_tbs:        "autoTradeCrtTbsOppositeToggle",
-  oteGoldenPocket: "autoTradeOteGoldenPocketOppositeToggle"
+  oteGoldenPocket: "autoTradeOteGoldenPocketOppositeToggle",
+  smartStructureRetest: "autoTradeSmartStructureRetestOppositeToggle"
 });
 
 const SIGNAL_FACTOR_DEFAULT_WEIGHTS = Object.freeze({
@@ -1843,7 +1847,8 @@ function syncPersistentAdaptiveTradeHistory() {
     failedPinBarHistory, fibScalpHistory, po3History, nyOpenRangeHistory,
     sessionRangeHistory, gridScalperMAHistory, gridScalperV2History, fvgStratHistory, liveScalpHistory,
     candleInterpHistory, orderblockHistory, tiktokHistory, po3_4hHistory,
-    breakerBlockHistory, oteGoldenPocketHistory, orbHistory, crtTbsHistory
+    breakerBlockHistory, oteGoldenPocketHistory, orbHistory, crtTbsHistory,
+    typeof smartStructureRetestHistory !== "undefined" ? smartStructureRetestHistory : null
   ].filter(Array.isArray);
   const now = Date.now();
 
@@ -1964,7 +1969,8 @@ function processAdaptiveResolvedSignals() {
     failedPinBarHistory, fibScalpHistory, po3History, nyOpenRangeHistory,
     sessionRangeHistory, gridScalperMAHistory, fvgStratHistory, liveScalpHistory,
     candleInterpHistory, orderblockHistory, tiktokHistory, po3_4hHistory,
-    breakerBlockHistory, oteGoldenPocketHistory, crtTbsHistory
+    breakerBlockHistory, oteGoldenPocketHistory, crtTbsHistory,
+    typeof smartStructureRetestHistory !== "undefined" ? smartStructureRetestHistory : null
   ].filter(Array.isArray);
 
   let touched = false;
@@ -2381,7 +2387,8 @@ function ensureAllKnownSignalIds() {
     fibScalpHistory, po3History, gridScalperMAHistory, fvgStratHistory,
     mtfTopDownHistory, nyOpenRangeHistory, sessionRangeHistory, tiktokHistory,
     orderblockHistory, candleInterpHistory, po3_4hHistory, breakerBlockHistory,
-    oteGoldenPocketHistory, orbHistory, crtTbsHistory
+    oteGoldenPocketHistory, orbHistory, crtTbsHistory,
+    typeof smartStructureRetestHistory !== "undefined" ? smartStructureRetestHistory : null
   ];
   let touched = false;
   for (const history of histories) {
@@ -2405,7 +2412,8 @@ function retryDeferredConfluenceOutcomes() {
     failedPinBarHistory, fibScalpHistory, po3History, nyOpenRangeHistory,
     sessionRangeHistory, gridScalperMAHistory, fvgStratHistory, liveScalpHistory,
     candleInterpHistory, orderblockHistory, tiktokHistory, po3_4hHistory, orbHistory,
-    breakerBlockHistory, oteGoldenPocketHistory, crtTbsHistory
+    breakerBlockHistory, oteGoldenPocketHistory, crtTbsHistory,
+    typeof smartStructureRetestHistory !== "undefined" ? smartStructureRetestHistory : null
   ].filter(Array.isArray);
   let touched = false;
   for (const arr of buckets) {
@@ -3383,6 +3391,26 @@ let orderblockEnabled   = false;     /* master toggle */
 let orderblockHistory   = [];        /* alert history */
 let lastOrderblockIdx   = -999;
 let autoTradeOrderblock = true;
+
+/* Smart Structure Retest uses the shared closed-candle pipeline and execution bridge. */
+let smartStructureRetestEnabled = false;
+let smartStructureRetestHistory = [];
+let smartStructureRetestModules = {
+  supply_demand_retest: true,
+  break_retest: true,
+  liquidity_sweep: true
+};
+let autoTradeSmartStructureRetest = true;
+let smartStructureRetestMinRR = 1.5;
+let smartStructureRetestStopBufferAtr = 0.2;
+let smartStructureRetestMaxSetupCandles = 18;
+let smartStructureRetestEmaFilter = false;
+let smartStructureRetestAdxFilter = false;
+let smartStructureRetestContextKey = null;
+const smartStructureRetestEngine = typeof window.SmartStructureRetestStrategy === "function"
+  ? new window.SmartStructureRetestStrategy()
+  : null;
+const SMART_STRUCTURE_STATE_KEY = `${LS_PREFIX}smartStructureState::`;
 
 /* ================= FEATURE: SESSION HEATMAP (17) ================= */
 let sessionHeatmapEnabled = false;   /* draw session colour bands on chart */
@@ -5693,13 +5721,14 @@ function renderStrategyAlerts() {
   _renderAlertList(UI.oteGoldenPocketAlertList, UI.oteGoldenPocketAlertCount, oteGoldenPocketHistory, "🎯", "OTE Golden Pocket");
   /* CRT + TBS */
   _renderAlertList(UI.crtTbsAlertList, UI.crtTbsAlertCount, crtTbsHistory, "🐢", "CRT+TBS");
+  _renderAlertList(UI.smartStructureRetestAlertList, UI.smartStructureRetestAlertCount, smartStructureRetestHistory, "🏛️", "Smart Structure Retest");
   /* Update the header badge with the total count across all strategies */
   const totalCount = liquiditySweepHistory.length + stopLossHuntHistory.length
     + failedPinBarHistory.length + fibScalpHistory.length + po3History.length
     + nyOpenRangeHistory.length + sessionRangeHistory.length + gridScalperMAHistory.length
     + gridScalperV2History.length + fvgStratHistory.length + mtfTopDownHistory.length + orderblockHistory.length
     + tiktokHistory.length + po3_4hHistory.length + breakerBlockHistory.length
-    + oteGoldenPocketHistory.length + crtTbsHistory.length;
+    + oteGoldenPocketHistory.length + crtTbsHistory.length + smartStructureRetestHistory.length;
   if (UI.strategyAlertTotalCount) UI.strategyAlertTotalCount.textContent = totalCount;
   /* Update the strategies ticker banner */
   renderStrategyTickerBanner();
@@ -9608,7 +9637,124 @@ function processCustomStrategies() {
   processOrb();
   /* Strategy 20: CRT + TBS */
   processCrtTbs();
+  processSmartStructureRetest();
   ensureAllKnownSignalIds();
+}
+
+function smartStructurePendingConflict(symbol, dir) {
+  const histories = [
+    signalHistory, liquiditySweepHistory, stopLossHuntHistory, failedPinBarHistory,
+    fibScalpHistory, po3History, gridScalperMAHistory, gridScalperV2History,
+    fvgStratHistory, mtfTopDownHistory, nyOpenRangeHistory, sessionRangeHistory,
+    tiktokHistory, orderblockHistory, candleInterpHistory, po3_4hHistory,
+    breakerBlockHistory, oteGoldenPocketHistory, orbHistory, crtTbsHistory,
+    smartStructureRetestHistory
+  ];
+  return histories.some(history => Array.isArray(history) && history.some(s =>
+    s && s.result === "PENDING" && (s.symbol || symbol) === symbol
+  ));
+}
+
+function persistSmartStructureState() {
+  if (!smartStructureRetestEngine || !smartStructureRetestContextKey ||
+      _historicalProcessing || _btSilent) return;
+  try {
+    localStorage.setItem(
+      SMART_STRUCTURE_STATE_KEY + encodeURIComponent(smartStructureRetestContextKey),
+      JSON.stringify(smartStructureRetestEngine.snapshot())
+    );
+  } catch (err) {
+    addLog(`⚠ Smart Structure state could not be saved: ${err.message}`);
+  }
+}
+
+function processSmartStructureRetest() {
+  if (!smartStructureRetestEnabled || !smartStructureRetestEngine || !candles.length) return;
+  const symbol = getActiveSymbol();
+  const entryTimeframeSec = getCurrentGranularitySec();
+  if (entryTimeframeSec <= 0 || entryTimeframeSec > 900 || 900 % entryTimeframeSec !== 0) return;
+
+  const closedCandles = (_historicalProcessing || _btSilent || candleCloseOnlyEnabled)
+    ? candles
+    : candles.slice(0, -1);
+  if (!closedCandles.length) return;
+  const contextKey = `${symbol}|${entryTimeframeSec}`;
+  if (contextKey !== smartStructureRetestContextKey) {
+    smartStructureRetestEngine.reset();
+    smartStructureRetestContextKey = contextKey;
+    if (!_historicalProcessing && !_btSilent) {
+      try {
+        const saved = localStorage.getItem(SMART_STRUCTURE_STATE_KEY + encodeURIComponent(contextKey));
+        if (saved) smartStructureRetestEngine.restore(JSON.parse(saved));
+      } catch (err) {
+        addLog(`⚠ Smart Structure state could not be restored: ${err.message}`);
+      }
+    }
+  }
+
+  const config = {
+    structureTimeframeSec: 900,
+    entryTimeframeSec,
+    enabledModules: { ...smartStructureRetestModules },
+    minRR: smartStructureRetestMinRR,
+    stopBufferAtr: smartStructureRetestStopBufferAtr
+      + (["boom", "crash", "dex"].includes(getMarketType(symbol)) ? 0.12
+        : getMarketType(symbol) === "jump" ? 0.08 : 0),
+    maxSetupCandles: smartStructureRetestMaxSetupCandles,
+    useEmaFilter: smartStructureRetestEmaFilter,
+    useAdxFilter: smartStructureRetestAdxFilter
+  };
+  const processingOptions = {
+    ...config,
+    symbol,
+    hasPendingSignal: dir => smartStructurePendingConflict(symbol, dir)
+  };
+  /* On a fresh page, consume older bars only as structure warm-up. Never replay
+     a stale historical confirmation into the live execution pipeline. */
+  if (!_btSilent && smartStructureRetestEngine.state.lastProcessedEpoch == null && closedCandles.length > 1) {
+    smartStructureRetestEngine.process(closedCandles.slice(0, -1), processingOptions);
+  }
+  const signals = smartStructureRetestEngine.process(closedCandles, processingOptions);
+  for (const signal of signals) {
+    signal.symbol = symbol;
+    signal._confFactors = ["Structure Strength", "Retest Quality", "ATR Confirmation", "Reward/Risk"];
+    signal._stratOutcomeSent = false;
+    signal._sentViaTelegram = false;
+    signal._oppMode = isStrategyOppositeEnabled("smartStructureRetest");
+    stampSignalLifecycle(signal, { atrAtSignal: signal.atrAtSignal });
+    if (!_historicalProcessing && !_btSilent && signal.expirationEpoch <= Date.now() / 1000) {
+      signal.result = "EXPIRED";
+      signal.status = "EXPIRED";
+      signal.lifecycleStatus = "EXPIRED";
+      smartStructureRetestEngine.setLifecycle(signal.signalId, "EXPIRED", "signal expired before dispatch");
+    }
+    smartStructureRetestHistory.unshift(signal);
+    if (smartStructureRetestHistory.length > 50) smartStructureRetestHistory.pop();
+
+    addLog(`🏛️ Smart Structure ${signal.module} ${signal.dir} @ ${fmt(signal.entry, 4)} | SL ${fmt(signal.sl, 4)} | TP ${fmt(signal.tp, 4)} | ${signal.confidence}%`);
+    if (!_historicalProcessing && !_btSilent) {
+      addStrategyTickerItem({ dir: signal.dir, type: "smart_structure_retest", label: `🏛️ ${signal.module.replace(/_/g, " ")}`, entry: signal.entry, epoch: signal.epoch });
+      if (telegramStrategyAutoSend) setTimeout(() => sendTelegramStrategyAlert(signal), CHART_RENDER_DELAY_MS);
+      if (signal.result === "PENDING" && Date.now() <= signal.validUntilMs &&
+          autoTradeStrategyEnabled && autoTradeSmartStructureRetest) {
+        executeAutoTrade({
+          dir: signal.dir, entry: signal.entry, sl: signal.sl, tp: signal.tp,
+          symbol, source: "strategy", strategyName: "smartStructureRetest",
+          signalId: signal.signalId, validUntilMs: signal.validUntilMs
+        });
+      } else if (signal.result === "PENDING" && Date.now() > signal.validUntilMs) {
+        signal.result = "EXPIRED";
+        signal.status = "EXPIRED";
+        signal.lifecycleStatus = "EXPIRED";
+        smartStructureRetestEngine.setLifecycle(signal.signalId, "EXPIRED", "signal expired before dispatch");
+      }
+    }
+  }
+  if (signals.length) {
+    renderStrategyAlerts();
+    updateStrategyBadges();
+  }
+  persistSmartStructureState();
 }
 
 /**
@@ -9653,6 +9799,7 @@ function getOppositeExecutionHistories() {
     [typeof oteGoldenPocketHistory !== "undefined" ? oteGoldenPocketHistory : null, "ote_golden_pocket"],
     [typeof orbHistory !== "undefined" ? orbHistory : null, "orb"],
     [typeof crtTbsHistory !== "undefined" ? crtTbsHistory : null, "crt_tbs"],
+    [typeof smartStructureRetestHistory !== "undefined" ? smartStructureRetestHistory : null, "smart_structure_retest"],
     [typeof liveScalpHistory !== "undefined" ? liveScalpHistory : null, "scalp"]
   ];
 }
@@ -9815,7 +9962,7 @@ function sweepOppositeTradeTracking(candle) {
     fibScalpHistory, po3History, gridScalperMAHistory, gridScalperV2History, fvgStratHistory,
     mtfTopDownHistory, nyOpenRangeHistory, sessionRangeHistory, tiktokHistory,
     orderblockHistory, candleInterpHistory, po3_4hHistory, breakerBlockHistory,
-    oteGoldenPocketHistory, orbHistory, crtTbsHistory, liveScalpHistory
+    oteGoldenPocketHistory, orbHistory, crtTbsHistory, smartStructureRetestHistory, liveScalpHistory
   ];
   const recovery = typeof window !== "undefined" ? window.postSLRecoveryAnalyzer : null;
   const baseline = !_oppTrackerBaselined;
@@ -9925,9 +10072,51 @@ function monitorCustomStrategyOutcomes(candle) {
   monitorOrbOutcomes(candle);
   /* Strategy 20: CRT + TBS */
   monitorCrtTbsOutcomes(candle);
+  monitorSmartStructureRetestOutcomes(candle);
   /* Feature 15: Multi-R ladder */
   monitorMultiRLadder(candles.length - 1);
   sweepOppositeTradeTracking(candle);
+}
+
+function monitorSmartStructureRetestOutcomes(candle) {
+  if (!candle) return;
+  let changed = false;
+  for (const signal of smartStructureRetestHistory) {
+    if (!signal || signal.result !== "PENDING" || Number(candle.epoch) <= Number(signal.epoch)) continue;
+    let result = null;
+    if (Number(candle.epoch) > Number(signal.expirationEpoch)) {
+      result = "EXPIRED";
+    } else {
+      const slHit = signal.dir === "BULL" ? candle.low <= signal.sl : candle.high >= signal.sl;
+      const tpHit = signal.dir === "BULL" ? candle.high >= signal.tp : candle.low <= signal.tp;
+      if (slHit && tpHit) result = resolveBothHit(signal);
+      else if (slHit) result = "LOSS";
+      else if (tpHit) result = "WIN";
+    }
+    if (!result) continue;
+    signal.result = result;
+    signal.status = result === "EXPIRED" ? "EXPIRED" : "CLOSED";
+    signal.lifecycleStatus = signal.status;
+    signal.exitPrice = result === "WIN" ? signal.tp : (result === "LOSS" ? signal.sl : candle.close);
+    signal.exitEpoch = candle.epoch;
+    smartStructureRetestEngine?.setLifecycle(signal.signalId, signal.status, `trade ${result.toLowerCase()}`);
+    addLog(`🏛️ Smart Structure ${signal.module} ${result} — ${signal.symbol}`);
+    if (!_historicalProcessing && telegramStrategyOutcomeSend && !signal._stratOutcomeSent && signal._sentViaTelegram === true) {
+      sendStrategyOutcomeTelegram(signal);
+    }
+    if (adaptiveConfluenceEnabled && !signal._confRecorded &&
+        (result === "WIN" || result === "LOSS") &&
+        recordConfluenceOutcome(signal._confFactors || [], result, signal.adaptiveScopeKey)) {
+      signal._confRecorded = true;
+    }
+    changed = true;
+  }
+  if (changed) {
+    renderStrategyAlerts();
+    updateStrategyWinRatesUI();
+    updateStatsUI();
+    persistSmartStructureState();
+  }
 }
 
 /* ================= MTF TOP-DOWN STRATEGY (Strategy 11) ================= */
@@ -13358,7 +13547,8 @@ async function sendStrategyOutcomeTelegram(signal) {
       liquiditySweepHistory, stopLossHuntHistory, failedPinBarHistory,
       po3History, fibScalpHistory, gridScalperMAHistory,
       nyOpenRangeHistory, sessionRangeHistory, fvgStratHistory, tiktokHistory,
-      po3_4hHistory, breakerBlockHistory, oteGoldenPocketHistory
+      po3_4hHistory, breakerBlockHistory, oteGoldenPocketHistory,
+      smartStructureRetestHistory
     ];
     /* Per-strategy breakdown for this specific strategy.
        Note: this function is only called for secondary strategies — the main breakout
@@ -13377,7 +13567,8 @@ async function sendStrategyOutcomeTelegram(signal) {
       : signal.type === "tiktok" ? tiktokHistory
       : signal.type === "po3_4h" ? po3_4hHistory
       : signal.type === "breaker_block" ? breakerBlockHistory
-      : signal.type === "ote_golden_pocket" ? oteGoldenPocketHistory : null;
+      : signal.type === "ote_golden_pocket" ? oteGoldenPocketHistory
+      : signal.type === "smart_structure_retest" ? smartStructureRetestHistory : null;
     for (const h of allStratHistories) {
       const isThis = h === thisHistory;
       for (const s of h) {
@@ -18390,6 +18581,14 @@ function rebuildWalkForwardProfilesFromHistory() {
   walkForwardProfiles = nextProfiles;
 }
 
+function markSmartStructureSignalExecuted(signal) {
+  if (!signal || signal.type !== "smart_structure_retest" || signal.result !== "PENDING") return;
+  signal.status = "EXECUTED";
+  signal.lifecycleStatus = "EXECUTED";
+  smartStructureRetestEngine?.setLifecycle(signal.signalId, "EXECUTED", "accepted by the existing execution pipeline");
+  persistSmartStructureState();
+}
+
 function executeAutoTrade(signal, _capturedWs) {
   if (_btSilent) return;  /* Backtest engine: replays must never place real orders */
   /* Mint the audit correlation id before the first gate so that every
@@ -18422,6 +18621,17 @@ function executeAutoTrade(signal, _capturedWs) {
   if (!signal || !signal.dir || (signal.dir !== "BULL" && signal.dir !== "BEAR")) {
     addLog("⚠ Auto-trade skipped — invalid signal direction");
     rejectSignal(`invalid signal direction`);
+    return;
+  }
+  if (Number.isFinite(signal.validUntilMs) && Date.now() > signal.validUntilMs) {
+    if (signal.type === "smart_structure_retest") {
+      signal.result = "EXPIRED";
+      signal.status = "EXPIRED";
+      signal.lifecycleStatus = "EXPIRED";
+      smartStructureRetestEngine?.setLifecycle(signal.signalId, "EXPIRED", "signal expired before execution");
+    }
+    addLog(`⚠ Auto-trade skipped — signal ${signal.signalId || ""} expired`);
+    rejectSignal("signal expired before execution");
     return;
   }
 
@@ -18631,6 +18841,7 @@ function executeAutoTrade(signal, _capturedWs) {
 
   if (autoTradeExecutionMode === "mt5") {
     stake = Math.max(mt5MinLot, Math.min(mt5MaxLot, stake));
+    markSmartStructureSignalExecuted(signal);
     submitMt5BridgeTrade({
       signal,
       signalId: auditSignalId,
@@ -18731,6 +18942,7 @@ function executeAutoTrade(signal, _capturedWs) {
     if (tpVal !== null && isFinite(tpVal) && tpVal > 0) limitOrder.take_profit = +fmt(Math.max(tpVal, MIN_LIMIT_ORDER_AMOUNT), 2);
   }
 
+  markSmartStructureSignalExecuted(signal);
   slot.inProgress = true;
   /* Generate unique trade ID for concurrent trade tracking (counter + timestamp = guaranteed unique) */
   const tradeId = `${symbol}_${Date.now()}_${++_autoTradeIdCounter}`;
@@ -22163,6 +22375,11 @@ function _snapshotChartGlobals() {
     candleInterpHistory, lastCandleInterpIdx, orderblockHistory, lastOrderblockIdx,
     tiktokHistory, lastTiktokIdx, po3_4hHistory, lastPo3_4hIdx,
     breakerBlockHistory, lastBreakerBlockIdx, oteGoldenPocketHistory, lastOteGoldenPocketIdx,
+    smartStructureRetestHistory, smartStructureRetestEnabled, smartStructureRetestModules,
+    autoTradeSmartStructureRetest, smartStructureRetestMinRR, smartStructureRetestStopBufferAtr,
+    smartStructureRetestMaxSetupCandles, smartStructureRetestEmaFilter, smartStructureRetestAdxFilter,
+    smartStructureRetestContextKey,
+    smartStructureRetestEngineState: smartStructureRetestEngine ? smartStructureRetestEngine.snapshot() : null,
     autoResetEnabled, emaFilterEnabled, htfFilterEnabled,
     atrToleranceEnabled, trailingStopEnabled, partialTpEnabled,
     falseBreakoutEnabled, minRREnabled, minRRValue, pureTrailingEnabled,
@@ -22234,6 +22451,17 @@ function _restoreChartGlobals(s) {
   po3_4hHistory = s.po3_4hHistory; lastPo3_4hIdx = s.lastPo3_4hIdx;
   breakerBlockHistory = s.breakerBlockHistory; lastBreakerBlockIdx = s.lastBreakerBlockIdx;
   oteGoldenPocketHistory = s.oteGoldenPocketHistory; lastOteGoldenPocketIdx = s.lastOteGoldenPocketIdx;
+  smartStructureRetestHistory = s.smartStructureRetestHistory || [];
+  smartStructureRetestEnabled = s.smartStructureRetestEnabled === true;
+  smartStructureRetestModules = s.smartStructureRetestModules || smartStructureRetestModules;
+  autoTradeSmartStructureRetest = s.autoTradeSmartStructureRetest !== false;
+  smartStructureRetestMinRR = Number.isFinite(s.smartStructureRetestMinRR) ? s.smartStructureRetestMinRR : 1.5;
+  smartStructureRetestStopBufferAtr = Number.isFinite(s.smartStructureRetestStopBufferAtr) ? s.smartStructureRetestStopBufferAtr : 0.2;
+  smartStructureRetestMaxSetupCandles = Number.isFinite(s.smartStructureRetestMaxSetupCandles) ? s.smartStructureRetestMaxSetupCandles : 18;
+  smartStructureRetestEmaFilter = s.smartStructureRetestEmaFilter === true;
+  smartStructureRetestAdxFilter = s.smartStructureRetestAdxFilter === true;
+  smartStructureRetestContextKey = s.smartStructureRetestContextKey || null;
+  if (s.smartStructureRetestEngineState) smartStructureRetestEngine?.restore(s.smartStructureRetestEngineState);
   autoResetEnabled = s.autoResetEnabled; emaFilterEnabled = s.emaFilterEnabled;
   htfFilterEnabled = s.htfFilterEnabled; atrToleranceEnabled = s.atrToleranceEnabled;
   trailingStopEnabled = s.trailingStopEnabled; partialTpEnabled = s.partialTpEnabled;
@@ -22466,6 +22694,14 @@ function saveSettings() {
       crtTbsEnabled,
       autoTradeCrtTbs,
       _crtStrictTbs,
+      smartStructureRetestEnabled,
+      smartStructureRetestModules,
+      autoTradeSmartStructureRetest,
+      smartStructureRetestMinRR,
+      smartStructureRetestStopBufferAtr,
+      smartStructureRetestMaxSetupCandles,
+      smartStructureRetestEmaFilter,
+      smartStructureRetestAdxFilter,
       /* Feature settings */
       orderblockEnabled,
       autoTradeOrderblock,
@@ -22755,6 +22991,31 @@ function restoreSettings() {
     if (UI.crtTbsToggle) UI.crtTbsToggle.checked = crtTbsEnabled;
     if (s.autoTradeCrtTbs != null) autoTradeCrtTbs = s.autoTradeCrtTbs;
     if (UI.autoTradeCrtTbsToggle) UI.autoTradeCrtTbsToggle.checked = autoTradeCrtTbs;
+    if (s.smartStructureRetestEnabled != null) smartStructureRetestEnabled = s.smartStructureRetestEnabled === true;
+    if (s.smartStructureRetestModules && typeof s.smartStructureRetestModules === "object") {
+      smartStructureRetestModules = {
+        ...smartStructureRetestModules,
+        ...s.smartStructureRetestModules
+      };
+    }
+    if (s.autoTradeSmartStructureRetest != null) autoTradeSmartStructureRetest = s.autoTradeSmartStructureRetest === true;
+    if (s.smartStructureRetestMinRR != null) smartStructureRetestMinRR = Math.max(1.5, Math.min(5, Number(s.smartStructureRetestMinRR) || 1.5));
+    if (s.smartStructureRetestStopBufferAtr != null && Number.isFinite(Number(s.smartStructureRetestStopBufferAtr))) {
+      smartStructureRetestStopBufferAtr = Math.max(0, Math.min(2, Number(s.smartStructureRetestStopBufferAtr)));
+    }
+    if (s.smartStructureRetestMaxSetupCandles != null) smartStructureRetestMaxSetupCandles = Math.max(3, Math.min(100, parseInt(s.smartStructureRetestMaxSetupCandles, 10) || 18));
+    if (s.smartStructureRetestEmaFilter != null) smartStructureRetestEmaFilter = s.smartStructureRetestEmaFilter === true;
+    if (s.smartStructureRetestAdxFilter != null) smartStructureRetestAdxFilter = s.smartStructureRetestAdxFilter === true;
+    if (UI.smartStructureRetestToggle) UI.smartStructureRetestToggle.checked = smartStructureRetestEnabled;
+    if (UI.smartStructureEmaFilterToggle) UI.smartStructureEmaFilterToggle.checked = smartStructureRetestEmaFilter;
+    if (UI.smartStructureAdxFilterToggle) UI.smartStructureAdxFilterToggle.checked = smartStructureRetestAdxFilter;
+    if (UI.smartStructureMinRRInput) UI.smartStructureMinRRInput.value = smartStructureRetestMinRR;
+    if (UI.smartStructureStopBufferInput) UI.smartStructureStopBufferInput.value = smartStructureRetestStopBufferAtr;
+    if (UI.smartStructureExpiryInput) UI.smartStructureExpiryInput.value = smartStructureRetestMaxSetupCandles;
+    if (UI.smartStructureSupplyDemandToggle) UI.smartStructureSupplyDemandToggle.checked = smartStructureRetestModules.supply_demand_retest;
+    if (UI.smartStructureBreakRetestToggle) UI.smartStructureBreakRetestToggle.checked = smartStructureRetestModules.break_retest;
+    if (UI.smartStructureLiquiditySweepToggle) UI.smartStructureLiquiditySweepToggle.checked = smartStructureRetestModules.liquidity_sweep;
+    if (UI.autoTradeSmartStructureRetestToggle) UI.autoTradeSmartStructureRetestToggle.checked = autoTradeSmartStructureRetest;
     if (s._crtStrictTbs != null) _crtStrictTbs = s._crtStrictTbs;
     if (UI.crtTbsStrictToggle) UI.crtTbsStrictToggle.checked = _crtStrictTbs;
 
@@ -23100,7 +23361,8 @@ function updateStrategyWinRatesUI() {
     { id: "stratWR_po3_4h",         history: po3_4hHistory,          label: "🕓 4H PO3" },
     { id: "stratWR_breakerBlock",   history: breakerBlockHistory,    label: "🧱 Breaker Block" },
     { id: "stratWR_oteGoldenPocket", history: oteGoldenPocketHistory, label: "🎯 OTE Golden Pocket" },
-    { id: "stratWR_crtTbs",          history: crtTbsHistory,           label: "🐢 CRT+TBS" }
+    { id: "stratWR_crtTbs",          history: crtTbsHistory,           label: "🐢 CRT+TBS" },
+    { id: "stratWR_smartStructureRetest", history: smartStructureRetestHistory, label: "🏛️ Smart Structure" }
   ];
   for (const r of rows) {
     const el = document.getElementById(r.id);
@@ -23361,7 +23623,8 @@ function getAggregatedStrategyHistory() {
     { history: tiktokHistory,          label: "📈 TikTok Fib" },
     { history: po3_4hHistory,          label: "🕓 4H PO3" },
     { history: breakerBlockHistory,    label: "🧱 Breaker Block" },
-    { history: oteGoldenPocketHistory, label: "🎯 OTE Golden Pocket" }
+    { history: oteGoldenPocketHistory, label: "🎯 OTE Golden Pocket" },
+    { history: smartStructureRetestHistory, label: "🏛️ Smart Structure Retest" }
   ];
 
   if (multiPanels.size === 0) {
@@ -23393,7 +23656,8 @@ function getAggregatedStrategyHistory() {
       { history: p.tiktokHistory          || [], label: "📈 TikTok Fib" },
       { history: p.po3_4hHistory          || [], label: "🕓 4H PO3" },
       { history: p.breakerBlockHistory    || [], label: "🧱 Breaker Block" },
-      { history: p.oteGoldenPocketHistory || [], label: "🎯 OTE Golden Pocket" }
+      { history: p.oteGoldenPocketHistory || [], label: "🎯 OTE Golden Pocket" },
+      { history: p.smartStructureRetestHistory || [], label: "🏛️ Smart Structure Retest" }
     ];
     for (const { history, label } of panelHistories) {
       for (const s of history) all.push(Object.assign({}, s, { _stratLabel: label }));
@@ -24672,9 +24936,22 @@ function initStrategyStateRegistry() {
       oteGoldenPocketHistory = [];
       orbHistory = [];
       crtTbsHistory = [];
+      smartStructureRetestHistory = [];
       nyOpenRangeHistory = [];
       sessionRangeHistory = [];
       lastMtfTopDownIdx = -999;
+    }
+  });
+
+  registerStrategyState("smart_structure_retest", {
+    resetCore() {
+      smartStructureRetestEngine?.reset();
+      smartStructureRetestContextKey = null;
+    },
+    resetSession() {
+      smartStructureRetestEngine?.reset();
+      smartStructureRetestContextKey = null;
+      smartStructureRetestHistory = [];
     }
   });
 }
@@ -24785,6 +25062,7 @@ function resetSession() {
   oteGoldenPocketHistory = [];
   orbHistory = [];
   crtTbsHistory = [];
+  smartStructureRetestHistory = [];
   nyOpenRangeHistory = [];
   sessionRangeHistory = [];
   renderStrategyAlerts();
@@ -29252,6 +29530,18 @@ function auditBacktestRegistry() {
       isEnabled: () => crtTbsEnabled, setEnabled: v => { crtTbsEnabled = v; },
       getHistory: () => crtTbsHistory, setHistory: v => { crtTbsHistory = v; },
       getCooldown: () => lastCrtTbsIdx, setCooldown: v => { lastCrtTbsIdx = v == null ? -999 : v; } },
+    { id: "smart_structure_retest",
+      isEnabled: () => smartStructureRetestEnabled, setEnabled: v => { smartStructureRetestEnabled = v; },
+      getHistory: () => smartStructureRetestHistory, setHistory: v => { smartStructureRetestHistory = v; },
+      getCooldown: () => ({
+        engine: smartStructureRetestEngine ? smartStructureRetestEngine.snapshot() : null,
+        context: smartStructureRetestContextKey
+      }),
+      setCooldown: s => {
+        if (s && s.engine && smartStructureRetestEngine) smartStructureRetestEngine.restore(s.engine);
+        else smartStructureRetestEngine?.reset();
+        smartStructureRetestContextKey = s ? s.context : null;
+      } },
     { id: "ny_open_range",
       isEnabled: () => nyOpenRangeEnabled, setEnabled: v => { nyOpenRangeEnabled = v; },
       getHistory: () => nyOpenRangeHistory, setHistory: v => { nyOpenRangeHistory = v; },
@@ -33563,6 +33853,7 @@ function applyStrategyAccess() {
     { id: "oteGoldenPocketToggle", key: "ote_golden_pocket", fn: () => { oteGoldenPocketEnabled = false; } },
     { id: "orbToggle",            key: "orb",               fn: () => { orbEnabled = false; } },
     { id: "crtTbsToggle",          key: "crt_tbs",           fn: () => { crtTbsEnabled = false; } },
+    { id: "smartStructureRetestToggle", key: "smart_structure_retest", fn: () => { smartStructureRetestEnabled = false; } },
   ];
 
   for (const { id, key, fn } of strategyMap) {
@@ -33613,6 +33904,7 @@ function updateStrategyBadges() {
     { badgeId: "stratBadge-oteGoldenPocket", toggleId: "oteGoldenPocketToggle", enabled: oteGoldenPocketEnabled },
     { badgeId: "stratBadge-orb",            toggleId: "orbToggle",            enabled: orbEnabled },
     { badgeId: "stratBadge-crtTbs",         toggleId: "crtTbsToggle",         enabled: crtTbsEnabled },
+    { badgeId: "stratBadge-smartStructureRetest", toggleId: "smartStructureRetestToggle", enabled: smartStructureRetestEnabled },
   ];
   for (const { badgeId, toggleId, enabled } of entries) {
     const badge  = document.getElementById(badgeId);
@@ -33860,6 +34152,9 @@ function createPanelState(symbol) {
     lastScalpCandleIdx: -999,
     orderblockHistory: [],
     lastOrderblockIdx: -999,
+    smartStructureRetestHistory: [],
+    smartStructureRetestEngineState: null,
+    smartStructureRetestContextKey: null,
     mtfSetupState: null,
     mtfTerminalBreakoutEpoch: null,
     lastMtfSetupAlertKey: "",
@@ -34036,6 +34331,16 @@ function activatePanel(p) {
   lastBreakerBlockIdx   = p.lastBreakerBlockIdx   != null ? p.lastBreakerBlockIdx   : -999;
   oteGoldenPocketHistory = p.oteGoldenPocketHistory || [];
   lastOteGoldenPocketIdx = p.lastOteGoldenPocketIdx != null ? p.lastOteGoldenPocketIdx : -999;
+  if (typeof smartStructureRetestHistory !== "undefined") {
+    smartStructureRetestHistory = p.smartStructureRetestHistory || [];
+  }
+  if (typeof smartStructureRetestContextKey !== "undefined") {
+    smartStructureRetestContextKey = p.smartStructureRetestContextKey || null;
+  }
+  if (typeof smartStructureRetestEngine !== "undefined") {
+    if (p.smartStructureRetestEngineState) smartStructureRetestEngine?.restore(p.smartStructureRetestEngineState);
+    else smartStructureRetestEngine?.reset();
+  }
   sessionRangeAsian   = p.sessionRangeAsian  || null;
   sessionRangeLondon  = p.sessionRangeLondon || null;
   sessionRangeNY      = p.sessionRangeNY     || null;
@@ -34202,6 +34507,9 @@ function savePanel(p) {
   p.lastBreakerBlockIdx   = lastBreakerBlockIdx;
   p.oteGoldenPocketHistory = oteGoldenPocketHistory;
   p.lastOteGoldenPocketIdx = lastOteGoldenPocketIdx;
+  p.smartStructureRetestHistory = smartStructureRetestHistory;
+  p.smartStructureRetestContextKey = smartStructureRetestContextKey;
+  p.smartStructureRetestEngineState = smartStructureRetestEngine ? smartStructureRetestEngine.snapshot() : null;
   p.sessionRangeAsian   = sessionRangeAsian;
   p.sessionRangeLondon  = sessionRangeLondon;
   p.sessionRangeNY      = sessionRangeNY;
@@ -36553,6 +36861,57 @@ document.addEventListener("DOMContentLoaded", () => {
       saveSettings();
     });
   }
+  if (UI.smartStructureRetestToggle) {
+    UI.smartStructureRetestToggle.addEventListener("change", () => {
+      smartStructureRetestEnabled = UI.smartStructureRetestToggle.checked;
+      saveSettings();
+      addLog(`🏛️ Smart Structure Retest ${smartStructureRetestEnabled ? "enabled" : "disabled"}`);
+      updateStrategyBadges();
+    });
+  }
+  [
+    ["smartStructureSupplyDemandToggle", "supply_demand_retest"],
+    ["smartStructureBreakRetestToggle", "break_retest"],
+    ["smartStructureLiquiditySweepToggle", "liquidity_sweep"]
+  ].forEach(([id, key]) => {
+    if (!UI[id]) return;
+    UI[id].addEventListener("change", () => {
+      smartStructureRetestModules[key] = UI[id].checked;
+      saveSettings();
+    });
+  });
+  if (UI.autoTradeSmartStructureRetestToggle) {
+    UI.autoTradeSmartStructureRetestToggle.addEventListener("change", () => {
+      autoTradeSmartStructureRetest = UI.autoTradeSmartStructureRetestToggle.checked;
+      saveSettings();
+    });
+  }
+  [
+    ["smartStructureEmaFilterToggle", value => { smartStructureRetestEmaFilter = value; }],
+    ["smartStructureAdxFilterToggle", value => { smartStructureRetestAdxFilter = value; }]
+  ].forEach(([id, setter]) => {
+    if (!UI[id]) return;
+    UI[id].addEventListener("change", () => {
+      setter(UI[id].checked);
+      saveSettings();
+    });
+  });
+  [
+    ["smartStructureMinRRInput", value => { smartStructureRetestMinRR = Math.max(1.5, Math.min(5, value)); }],
+    ["smartStructureStopBufferInput", value => { smartStructureRetestStopBufferAtr = Math.max(0, Math.min(2, value)); }],
+    ["smartStructureExpiryInput", value => { smartStructureRetestMaxSetupCandles = Math.max(3, Math.min(100, Math.round(value))); }]
+  ].forEach(([id, setter]) => {
+    if (!UI[id]) return;
+    UI[id].addEventListener("change", () => {
+      const value = Number(UI[id].value);
+      if (!Number.isFinite(value)) return;
+      setter(value);
+      UI[id].value = id === "smartStructureMinRRInput" ? smartStructureRetestMinRR
+        : id === "smartStructureStopBufferInput" ? smartStructureRetestStopBufferAtr
+        : smartStructureRetestMaxSetupCandles;
+      saveSettings();
+    });
+  });
   if (UI.telegramBotToken) {
     UI.telegramBotToken.addEventListener("input", () => { telegramBotToken = UI.telegramBotToken.value; });
     UI.telegramBotToken.addEventListener("change", saveSettings);
