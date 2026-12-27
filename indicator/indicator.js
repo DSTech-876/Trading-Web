@@ -3401,11 +3401,11 @@ let smartStructureRetestModules = {
   liquidity_sweep: true
 };
 let autoTradeSmartStructureRetest = true;
-let smartStructureRetestMinRR = 1.5;
+let smartStructureRetestMinRR = 2;
 let smartStructureRetestStopBufferAtr = 0.2;
 let smartStructureRetestMaxSetupCandles = 18;
-let smartStructureRetestEmaFilter = false;
-let smartStructureRetestAdxFilter = false;
+let smartStructureRetestEmaFilter = true;
+let smartStructureRetestAdxFilter = true;
 let smartStructureRetestContextKey = null;
 const smartStructureRetestEngine = typeof window.SmartStructureRetestStrategy === "function"
   ? new window.SmartStructureRetestStrategy()
@@ -22455,11 +22455,11 @@ function _restoreChartGlobals(s) {
   smartStructureRetestEnabled = s.smartStructureRetestEnabled === true;
   smartStructureRetestModules = s.smartStructureRetestModules || smartStructureRetestModules;
   autoTradeSmartStructureRetest = s.autoTradeSmartStructureRetest !== false;
-  smartStructureRetestMinRR = Number.isFinite(s.smartStructureRetestMinRR) ? s.smartStructureRetestMinRR : 1.5;
+  smartStructureRetestMinRR = Number.isFinite(s.smartStructureRetestMinRR) ? s.smartStructureRetestMinRR : 2;
   smartStructureRetestStopBufferAtr = Number.isFinite(s.smartStructureRetestStopBufferAtr) ? s.smartStructureRetestStopBufferAtr : 0.2;
   smartStructureRetestMaxSetupCandles = Number.isFinite(s.smartStructureRetestMaxSetupCandles) ? s.smartStructureRetestMaxSetupCandles : 18;
-  smartStructureRetestEmaFilter = s.smartStructureRetestEmaFilter === true;
-  smartStructureRetestAdxFilter = s.smartStructureRetestAdxFilter === true;
+  smartStructureRetestEmaFilter = s.smartStructureRetestEmaFilter !== false;
+  smartStructureRetestAdxFilter = s.smartStructureRetestAdxFilter !== false;
   smartStructureRetestContextKey = s.smartStructureRetestContextKey || null;
   if (s.smartStructureRetestEngineState) smartStructureRetestEngine?.restore(s.smartStructureRetestEngineState);
   autoResetEnabled = s.autoResetEnabled; emaFilterEnabled = s.emaFilterEnabled;
@@ -30092,10 +30092,11 @@ function computeBacktestMetrics(trades, cfg) {
     if (pnl > bestTrade)  bestTrade = pnl;
     if (pnl < worstTrade) worstTrade = pnl;
 
-    if (sig.result === "WIN")            { wins++;  winStreak++; lossStreak = 0; }
-    else if (sig.result === "LOSS")      { losses++; lossStreak++; winStreak = 0; }
-    else if (sig.result === "BREAKEVEN") { breakevens++; winStreak = 0; lossStreak = 0; }
-    else                                 { expired++; winStreak = 0; lossStreak = 0; }
+    /* Grade win/loss by realized net P&L after costs; expiry remains a separate exit reason. */
+    if (pnl > 0) { wins++; winStreak++; lossStreak = 0; }
+    else if (pnl < 0) { losses++; lossStreak++; winStreak = 0; }
+    else { breakevens++; winStreak = 0; lossStreak = 0; }
+    if (sig.result === "EXPIRED") expired++;
     if (sig.ambiguous === true || sig._ambiguous === true) ambiguous++;
     if (winStreak  > maxWinStreak)  maxWinStreak  = winStreak;
     if (lossStreak > maxLossStreak) maxLossStreak = lossStreak;
@@ -30794,10 +30795,11 @@ function _btAggregateStrategyResults(rows, initialBalance, cfg) {
     if (pnl > 0) grossProfit += pnl; else if (pnl < 0) grossLoss += -pnl;
     if (pnl > bestTrade)  bestTrade = pnl;
     if (pnl < worstTrade) worstTrade = pnl;
-    if (t.result === "WIN")            { wins++; winStreak++; lossStreak = 0; }
-    else if (t.result === "LOSS")      { losses++; lossStreak++; winStreak = 0; }
-    else if (t.result === "BREAKEVEN") { breakevens++; winStreak = 0; lossStreak = 0; }
-    else                               { expired++; winStreak = 0; lossStreak = 0; }
+    /* Portfolio summaries use the same net-profit grading as per-symbol metrics. */
+    if (pnl > 0) { wins++; winStreak++; lossStreak = 0; }
+    else if (pnl < 0) { losses++; lossStreak++; winStreak = 0; }
+    else { breakevens++; winStreak = 0; lossStreak = 0; }
+    if (t.result === "EXPIRED") expired++;
     if (t.ambiguous === true) ambiguous++;
     totalCost += +t.cost || 0;
     if (winStreak  > maxWinStreak)  maxWinStreak  = winStreak;

@@ -194,6 +194,43 @@ test('metrics compute net profit, win rate, profit factor and max drawdown', () 
   assert.equal(m.trades[0].rMultiple, 2);
 });
 
+test('win rate grades timed-out trades by realized net P&L, not exit label', () => {
+  const api = loadEngine();
+  const cfg = {
+    symbol: 'R_100', startSec: 0, endSec: 1,
+    initialBalance: 1000, sizingMode: 'lot', lotSize: 1, riskPercent: 0
+  };
+  const trades = [
+    { strategy: 'demo_strat', dir: 'BULL', result: 'EXPIRED', entry: 100, sl: 90, tp: 120, exitPrice: 110 },
+    { strategy: 'demo_strat', dir: 'BEAR', result: 'EXPIRED', entry: 100, sl: 110, tp: 90, exitPrice: 105 },
+    { strategy: 'demo_strat', dir: 'BULL', result: 'WIN', entry: 100, sl: 90, tp: 110, exitPrice: 100.1 }
+  ];
+
+  const metrics = api.computeBacktestMetrics(trades, {
+    ...cfg,
+    costs: { spreadPct: 0.2, slippagePct: 0.1, commissionPerLot: 0 }
+  });
+  assert.equal(metrics.wins, 1);
+  assert.equal(metrics.losses, 2);
+  assert.equal(metrics.expired, 2);
+  assert.ok(Math.abs(metrics.winRate - 100 / 3) < 1e-10);
+  assert.ok(metrics.trades[2].pnl < 0, 'execution costs can turn a labeled WIN into a net loss');
+  assert.equal(metrics.trades[0].result, 'EXPIRED', 'exit reason remains available separately from profitability');
+
+  const portfolio = api._btAggregateStrategyResults([{
+    symbol: 'R_100',
+    trades: [
+      { ...trades[0], pnl: 10 },
+      { ...trades[1], pnl: -5 },
+      { ...trades[2], pnl: -0.3 }
+    ]
+  }], 1000);
+  assert.equal(portfolio.wins, 1);
+  assert.equal(portfolio.losses, 2);
+  assert.equal(portfolio.expired, 2);
+  assert.ok(Math.abs(portfolio.winRate - 100 / 3) < 1e-10);
+});
+
 test('risk % sizing compounds off the running balance', () => {
   const api = loadEngine();
   const cfg = {
