@@ -67,6 +67,7 @@ function strategyCode(string $source, string $strategyName): string
         'scalp' => 'SCP', 'livescalp' => 'SCP',
         'po3' => 'PO3', 'po3_4h' => 'P4H', 'breaker_block' => 'BBK',
         'ote_golden_pocket' => 'OTE', 'orb' => 'ORB', 'crt_tbs' => 'CRT',
+        'smartstructureretest' => 'SSR',
         'gridscalperma' => 'GSM', 'gridscalperv2' => 'GS2', 'fvgstrat' => 'FVG',
         'mtftopdown' => 'MTF', 'candleinterp' => 'CDI', 'orderblock' => 'OBK',
         'nyopenrange' => 'NYR', 'sessionrange' => 'SSR', 'liquiditysweep' => 'LQS',
@@ -117,6 +118,7 @@ $strategyCases = [
     ['strategy', 'mtfTopDown', 'MTF'],
     ['strategy', 'crt_tbs', 'CRT'],
     ['strategy', 'po3_4h', 'P4H'],
+    ['strategy', 'smartStructureRetest', 'SSR'],
     ['strategy', 'liquiditySweep', 'LQS'],
     ['breakout', '', 'BRK'],            // breakout-retest engine sends no strategyName
     ['strategy', 'brand_new_strategy', 'BRA'], // unmapped strategy still distinguishable

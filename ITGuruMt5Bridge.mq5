@@ -164,6 +164,7 @@ string StrategyCode(const string source, const string strategyName)
    if(lower=="ote_golden_pocket")                    return "OTE";
    if(lower=="orb")                                  return "ORB";
    if(lower=="crt_tbs")                              return "CRT";
+   if(lower=="smartstructureretest")                  return "SSR";
    if(lower=="gridscalperma")                        return "GSM";
    if(lower=="gridscalperv2")                        return "GS2";
    if(lower=="fvgstrat")                             return "FVG";
