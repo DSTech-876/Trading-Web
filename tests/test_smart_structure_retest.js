@@ -2,9 +2,16 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   SmartStructureRetestStrategy,
+  SMART_STRUCTURE_DEFAULTS,
   aggregateCandles,
   confirmedSwings
 } = require('../indicator/SmartStructureRetestStrategy');
+
+test('fresh strategy defaults require stronger reward/risk and trend confirmation', () => {
+  assert.equal(SMART_STRUCTURE_DEFAULTS.minRR, 2);
+  assert.equal(SMART_STRUCTURE_DEFAULTS.useEmaFilter, true);
+  assert.equal(SMART_STRUCTURE_DEFAULTS.useAdxFilter, true);
+});
 
 function bars(rows, step = 900) {
   return rows.map((row, i) => ({
